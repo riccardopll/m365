@@ -14,7 +14,6 @@ import (
 	"github.com/riccardopll/m365/internal/config"
 )
 
-// OAuthError is a failure reported by Microsoft's sign-in service.
 type OAuthError struct {
 	Code     string
 	Status   int

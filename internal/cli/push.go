@@ -101,7 +101,6 @@ func (a *App) pushClient() (*push.Client, error) {
 	return push.NewClient(connection), nil
 }
 
-// pushAccount is the name the Worker knows the selected account by.
 func (a *App) pushAccount() (string, error) {
 	account, err := a.Auth.Resolve(a.account)
 	return strings.ToLower(account.Name), err

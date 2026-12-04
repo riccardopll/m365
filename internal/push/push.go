@@ -16,7 +16,6 @@ import (
 
 const connectionFile = "push.json"
 
-// Connection is where the push Worker runs and the token that administers it.
 type Connection struct {
 	URL        string `json:"url"`
 	AdminToken string `json:"admin_token"`
@@ -57,7 +56,6 @@ func Save(dir string, connection Connection) error {
 	return config.Write(dir, connectionFile, raw)
 }
 
-// Client calls a connected Worker.
 type Client struct {
 	Connection Connection
 	HTTP       *http.Client
@@ -76,7 +74,6 @@ func NewClient(connection Connection) *Client {
 	}
 }
 
-// Path joins escaped segments under the Worker's admin API.
 func Path(segments ...string) string {
 	escaped := make([]string, len(segments))
 	for i, segment := range segments {
@@ -85,7 +82,6 @@ func Path(segments ...string) string {
 	return "/admin/" + strings.Join(escaped, "/")
 }
 
-// Call sends an admin request and decodes the JSON response into `result`.
 func (c *Client) Call(method, path string, body, result any) error {
 	var data io.Reader
 	if body != nil {

@@ -20,7 +20,6 @@ func Errorf(format string, args ...any) error {
 	return &UserError{Message: fmt.Sprintf(format, args...)}
 }
 
-// BaseDir is the directory that holds per-application config directories.
 func BaseDir() string {
 	if configured := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(configured) {
 		return configured
@@ -32,7 +31,6 @@ func BaseDir() string {
 	return filepath.Join(home, ".config")
 }
 
-// Dir is m365's own config directory.
 func Dir() string { return filepath.Join(BaseDir(), "m365") }
 
 func ensureDir(dir string) error {

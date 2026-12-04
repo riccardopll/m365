@@ -32,7 +32,6 @@ const (
 
 var requiredMailScopes = []string{"Mail.ReadWrite", "Mail.Send"}
 
-// Session is one signed-in account as saved on disk.
 type Session struct {
 	Tenant         string  `json:"tenant"`
 	ClientID       string  `json:"client_id"`
@@ -60,7 +59,6 @@ type sessionFileContent struct {
 	Accounts []Session `json:"accounts"`
 }
 
-// GraphCredentials authorize Microsoft Graph calls for one account.
 type GraphCredentials struct {
 	AccessToken string
 	ExpiresAt   time.Time
@@ -69,7 +67,6 @@ type GraphCredentials struct {
 	Scopes      []string
 }
 
-// TeamsCredentials authorize Teams messaging calls for one account.
 type TeamsCredentials struct {
 	SkypeToken  string
 	ExpiresAt   time.Time
@@ -79,14 +76,12 @@ type TeamsCredentials struct {
 	SkypeID     string
 }
 
-// Account describes a signed-in account without its secrets.
 type Account struct {
 	Name        string
 	DisplayName string
 	Tenant      string
 }
 
-// SignIn reports what a new or imported login can do.
 type SignIn struct {
 	DisplayName string
 	Username    string
@@ -94,7 +89,6 @@ type SignIn struct {
 	TeamsError  error
 }
 
-// Manager reads, renews, and saves logins.
 type Manager struct {
 	Dir         string
 	LoginURL    string
@@ -425,7 +419,6 @@ func (m *Manager) renewTeams(session Session, save func(Session) error) (Session
 	return updated, nil
 }
 
-// LoginOptions configure a device-code sign-in.
 type LoginOptions struct {
 	Tenant      string
 	ClientID    string
@@ -652,7 +645,6 @@ func (m *Manager) update(
 	return updated, changeErr
 }
 
-// Graph returns Microsoft Graph credentials for an account, renewing them when needed.
 func (m *Manager) Graph(account string, forceRefresh bool) (GraphCredentials, error) {
 	session, err := m.update(account, func(session Session, _ func(Session) error) (Session, error) {
 		fresh := time.Until(unixTime(session.GraphExpiresAt)) >= minLifetime
@@ -667,7 +659,6 @@ func (m *Manager) Graph(account string, forceRefresh bool) (GraphCredentials, er
 	return graphCredentials(session)
 }
 
-// Teams returns Teams messaging credentials for an account, renewing them when needed.
 func (m *Manager) Teams(account string, forceRefresh bool) (TeamsCredentials, error) {
 	session, err := m.update(account, func(session Session, save func(Session) error) (Session, error) {
 		if session.SkypeToken != "" && !forceRefresh {
@@ -687,7 +678,6 @@ func (m *Manager) Teams(account string, forceRefresh bool) (TeamsCredentials, er
 	return teamsCredentials(session)
 }
 
-// Resolve returns the signed-in account that `account` selects.
 func (m *Manager) Resolve(account string) (Account, error) {
 	sessions, err := m.readSessions()
 	if err != nil {

@@ -36,7 +36,6 @@ type failure struct{}
 
 func (failure) Error() string { return "the command reported a failure" }
 
-// usageError is a mistake in how a command was invoked.
 type usageError struct{ message string }
 
 func (e usageError) Error() string { return e.message }
@@ -70,7 +69,6 @@ func (a *App) run(handle handler) func(*cobra.Command, []string) error {
 	}
 }
 
-// Run executes the CLI and returns its exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	app := &App{Auth: auth.NewManager(), Stdin: stdin, Stdout: stdout, Stderr: stderr}
 	app.Auth.Stderr = stderr
@@ -84,7 +82,6 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return app.Execute(args)
 }
 
-// Execute runs one command line against this App.
 func (a *App) Execute(args []string) int {
 	root := a.rootCommand()
 	root.SetArgs(args)

@@ -41,7 +41,6 @@ var wellKnownFolders = map[string]string{
 	"outbox":       "outbox",
 }
 
-// APIError is a failed Microsoft Graph call.
 type APIError struct {
 	Message string
 	Status  int
@@ -58,7 +57,6 @@ type Folder struct {
 	Unread any
 }
 
-// Client calls Microsoft Graph for one account.
 type Client struct {
 	GraphURL    string
 	AccessToken string
@@ -161,7 +159,6 @@ func (c *Client) FindFolder(target string) (Folder, error) {
 	)
 }
 
-// ListMessages returns the newest messages in a folder and whether more exist.
 func (c *Client) ListMessages(folderID string, limit int, unreadOnly bool) ([]map[string]any, bool, error) {
 	params := url.Values{
 		"$select":  {summaryFields},
@@ -175,7 +172,6 @@ func (c *Client) ListMessages(folderID string, limit int, unreadOnly bool) ([]ma
 	return c.messagePage("/me/mailFolders/"+url.PathEscape(folderID)+"/messages", params)
 }
 
-// SearchMessages searches one folder, or all mail when folderID is empty.
 func (c *Client) SearchMessages(query string, limit int, folderID string) ([]map[string]any, bool, error) {
 	escaped := strings.ReplaceAll(strings.ReplaceAll(query, `\`, `\\`), `"`, `\"`)
 	params := url.Values{
@@ -206,7 +202,6 @@ func (c *Client) MarkRead(messageID string) error {
 	return err
 }
 
-// Draft is a new message to save in Drafts.
 type Draft struct {
 	Subject string
 	Body    string

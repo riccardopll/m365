@@ -21,26 +21,22 @@ const SelfChatID = "48:notes"
 
 var regionPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
 
-// APIError is a failed Teams messaging call.
 type APIError struct{ Message string }
 
 func (e *APIError) Error() string { return e.Message }
 
-// Chat names a conversation.
 type Chat struct {
 	Name string
 	ID   string
 	Type string
 }
 
-// Sent describes a message that Teams accepted and showed back.
 type Sent struct {
 	MessageID       string
 	ClientMessageID string
 	ArrivalTime     any
 }
 
-// Client calls the Teams messaging service for one account.
 type Client struct {
 	MessageHost string
 	SkypeToken  string
@@ -63,7 +59,6 @@ func NewClient(skypeToken, displayName, region string) (*Client, error) {
 	}, nil
 }
 
-// MessageHost is the messaging service for a Teams region.
 func MessageHost(region string) (string, error) {
 	if !regionPattern.MatchString(region) {
 		return "", config.Errorf("The Teams token has no valid messaging region. Run `m365 login`.")
@@ -99,7 +94,6 @@ func (c *Client) ListChats() ([]Chat, error) {
 	return chats, nil
 }
 
-// ThreadType is the kind of conversation, e.g. a group chat or a channel.
 func ThreadType(conversation map[string]any) string {
 	thread, _ := conversation["threadProperties"].(map[string]any)
 	for _, key := range []string{"productThreadType", "threadType"} {
@@ -110,7 +104,6 @@ func ThreadType(conversation map[string]any) string {
 	return ""
 }
 
-// FindChat resolves an exact chat name, a conversation ID, or `me`.
 func (c *Client) FindChat(target string) (Chat, error) {
 	if strings.HasPrefix(target, "19:") || strings.HasPrefix(target, "48:") {
 		return Chat{ID: target, Name: target, Type: "id"}, nil
