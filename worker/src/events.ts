@@ -1,3 +1,5 @@
+import { plainText, preview } from "./mailText";
+
 export type Kind = "mail" | "teams";
 
 export function isKind(value: string): value is Kind {
@@ -64,10 +66,16 @@ function mailboxes(recipients: unknown): string {
   return Array.isArray(recipients) ? recipients.map(mailbox).join("; ") : "";
 }
 
-/** A mail message in the shape `m365 mail read` prints. */
+/**
+ * A mail message in the shape `m365 mail read` prints, with two differences that keep an
+ * event readable: the body is plain text whose links are unwrapped from Outlook safelinks,
+ * and a preview of it comes first, so a receiver that shows only the start still shows it.
+ */
 export function mailData(message: Json, attachments: Json[]): Json {
   const body = object(message.body);
+  const text = typeof body.content === "string" ? plainText(body.content, body.contentType) : null;
   return {
+    preview: text === null ? null : preview(text),
     id: message.id ?? null,
     conversation_id: message.conversationId ?? null,
     subject: message.subject ?? null,
@@ -88,8 +96,8 @@ export function mailData(message: Json, attachments: Json[]): Json {
       size: attachment.size ?? null,
       inline: attachment.isInline ?? null,
     })),
-    body_type: body.contentType ?? null,
-    body: body.content ?? null,
+    body_type: text === null ? (body.contentType ?? null) : "text",
+    body: text,
   };
 }
 

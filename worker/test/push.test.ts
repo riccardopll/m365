@@ -108,6 +108,7 @@ describe("mail", () => {
       kind: "mail",
       account: "mail@example.com",
       data: {
+        preview: "Body of message-1",
         id: "message-1",
         conversation_id: "conversation-message-1",
         subject: "Subject message-1",
