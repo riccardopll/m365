@@ -13,23 +13,12 @@ import (
 
 func (a *App) accountCommands() []*cobra.Command {
 	var options auth.LoginOptions
-	var noBrowser, fromOutlookCLI bool
+	var noBrowser bool
 	login := &cobra.Command{
 		Use:   "login",
 		Short: "Sign in a Microsoft work or school account for mail and Teams; repeat to add another",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
-			if fromOutlookCLI {
-				signIns, err := a.Auth.ImportOutlookCLI()
-				imported := make([]any, len(signIns))
-				for i, signIn := range signIns {
-					imported[i] = signInRecord(signIn)
-				}
-				if len(imported) == 0 {
-					return nil, err
-				}
-				return record(field("ok", err == nil), field("accounts", imported)), err
-			}
 			options.OpenBrowser = !noBrowser
 			signIn, err := a.Auth.Login(options)
 			if err != nil {
@@ -42,8 +31,6 @@ func (a *App) accountCommands() []*cobra.Command {
 	login.Flags().StringVar(&options.ClientID, "client-id", "",
 		"Sign in through your own app registration instead of the default")
 	login.Flags().BoolVar(&noBrowser, "no-browser", false, "Print the sign-in URL and code")
-	login.Flags().BoolVar(&fromOutlookCLI, "from-outlook-cli", false,
-		"Adopt the logins saved by outlook-cli instead of signing in")
 
 	logout := &cobra.Command{
 		Use:   "logout",

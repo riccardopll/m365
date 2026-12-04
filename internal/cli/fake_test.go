@@ -199,6 +199,8 @@ func (m *microsoft) caller(incoming *http.Request, resource string) (identity, b
 	return m.identityByOID(parts[1])
 }
 
+var itemNotFound = object{"error": object{"code": "ErrorItemNotFound", "message": "The item was not found."}}
+
 func (m *microsoft) serveGraph(writer http.ResponseWriter, incoming *http.Request, raw []byte) {
 	if _, ok := m.caller(incoming, "graph"); !ok {
 		respond(writer, 401, object{"error": object{"code": "InvalidAuthenticationToken", "message": "Expired."}})
@@ -252,11 +254,25 @@ func (m *microsoft) serveGraph(writer http.ResponseWriter, incoming *http.Reques
 	case len(segments) == 4 && segments[3] == "attachments":
 		id, _ := url.PathUnescape(segments[2])
 		respond(writer, 200, object{"value": m.attachments[id]})
+	case len(segments) == 4 && segments[3] == "move":
+		id, _ := url.PathUnescape(segments[2])
+		message, found := m.messages[id]
+		if !found {
+			respond(writer, 404, itemNotFound)
+			return
+		}
+		message["parentFolderId"] = body["destinationId"]
+		respond(writer, 201, message)
 	case len(segments) == 3 && segments[1] == "messages":
 		id, _ := url.PathUnescape(segments[2])
 		message, found := m.messages[id]
 		if !found {
-			respond(writer, 404, object{"error": object{"code": "ErrorItemNotFound", "message": "The item was not found."}})
+			respond(writer, 404, itemNotFound)
+			return
+		}
+		if method == http.MethodDelete {
+			delete(m.messages, id)
+			respond(writer, 204, nil)
 			return
 		}
 		if method == http.MethodPatch {

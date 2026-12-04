@@ -202,6 +202,26 @@ func (c *Client) MarkRead(messageID string) error {
 	return err
 }
 
+// GetMessageLocation returns a message's subject and the folder that holds it.
+func (c *Client) GetMessageLocation(messageID string) (map[string]any, error) {
+	return c.request(http.MethodGet, "/me/messages/"+url.PathEscape(messageID),
+		url.Values{"$select": {"id,subject,parentFolderId"}}, nil, false)
+}
+
+// MoveToDeletedItems does what Delete does in Outlook.
+func (c *Client) MoveToDeletedItems(messageID string) error {
+	_, err := c.request(http.MethodPost, "/me/messages/"+url.PathEscape(messageID)+"/move", nil,
+		map[string]any{"destinationId": "deleteditems"}, false)
+	return err
+}
+
+// DeletePermanently does what Shift+Delete does in Outlook: the message skips Deleted Items
+// and stays recoverable only for as long as the organization retains deleted items.
+func (c *Client) DeletePermanently(messageID string) error {
+	_, err := c.request(http.MethodDelete, "/me/messages/"+url.PathEscape(messageID), nil, nil, false)
+	return err
+}
+
 type Draft struct {
 	Subject string
 	Body    string
