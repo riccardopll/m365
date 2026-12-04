@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -549,68 +548,6 @@ func (m *Manager) completeSignIn(session Session) (SignIn, error) {
 		sessions = nil
 	}
 	return signIn, m.writeSessions(withSession(sessions, withTeams))
-}
-
-// ImportOutlookCLI adopts the logins saved by outlook-cli, without a new sign-in.
-func (m *Manager) ImportOutlookCLI() ([]SignIn, error) {
-	source := filepath.Join(config.BaseDir(), "outlook-cli")
-	raw, err := config.Read(source, sessionFile)
-	if err != nil {
-		return nil, err
-	}
-	if raw == nil {
-		return nil, config.Errorf("No outlook-cli login was found in %s.", source)
-	}
-	type outlookSession struct {
-		Version      int    `json:"version"`
-		Tenant       string `json:"tenant"`
-		ClientID     string `json:"client_id"`
-		RefreshToken string `json:"refresh_token"`
-		DisplayName  string `json:"display_name"`
-		Username     string `json:"username"`
-		AccountID    string `json:"account_id"`
-	}
-	var store struct {
-		outlookSession
-		Accounts []outlookSession `json:"accounts"`
-	}
-	if err := json.Unmarshal(raw, &store); err != nil {
-		return nil, config.Errorf("The outlook-cli login in %s is invalid.", source)
-	}
-	saved := store.Accounts
-	if store.Version == 1 {
-		// A file saved before outlook-cli supported several accounts holds a single login.
-		saved = []outlookSession{store.outlookSession}
-	}
-	if len(saved) == 0 {
-		return nil, config.Errorf("No outlook-cli login was found in %s.", source)
-	}
-	var signIns []SignIn
-	for _, each := range saved {
-		session := Session{
-			Tenant:       each.Tenant,
-			ClientID:     each.ClientID,
-			RefreshToken: each.RefreshToken,
-			DisplayName:  each.DisplayName,
-			Username:     each.Username,
-			AccountID:    each.AccountID,
-		}
-		_, tenantErr := validateTenant(session.Tenant)
-		_, clientErr := validateClientID(session.ClientID)
-		if tenantErr != nil || clientErr != nil || session.RefreshToken == "" || session.Name() == "" {
-			return signIns, config.Errorf("The outlook-cli login in %s is invalid.", source)
-		}
-		session, err := m.renewGraph(session)
-		if err != nil {
-			return signIns, fmt.Errorf("%s: %w", each.Username, err)
-		}
-		signIn, err := m.completeSignIn(session)
-		if err != nil {
-			return signIns, err
-		}
-		signIns = append(signIns, signIn)
-	}
-	return signIns, nil
 }
 
 // update runs `change` on the selected session under the store lock and saves the result.

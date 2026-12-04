@@ -164,48 +164,6 @@ func TestCredentialsRenewAndKeepTheRotatedRefreshToken(t *testing.T) {
 	}
 }
 
-func writeOutlookLogins(t *testing.T, content string) {
-	t.Helper()
-	directory := filepath.Join(config.BaseDir(), "outlook-cli")
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(directory, "session.json"), []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func outlookLogin(who identity) string {
-	return `{"version":1,"tenant":"` + who.Tenant + `","client_id":"1fec8e78-bce4-4aaf-ab1b-5451cc387264",` +
-		`"refresh_token":"refresh:` + who.OID + `:0","display_name":"` + who.Name + `","username":"` + who.Username +
-		`","account_id":"` + who.OID + `","access_token":"old","expires_at":1,"scopes":"x"}`
-}
-
-func TestLoginAdoptsOutlookCLILogins(t *testing.T) {
-	s := newSession(t)
-	code, _, stderr := s.run("login", "--from-outlook-cli")
-	if code != 1 || !strings.Contains(stderr, "No outlook-cli login was found") {
-		t.Fatalf("exit %d: %s", code, stderr)
-	}
-
-	writeOutlookLogins(t, `{"version":2,"accounts":[`+outlookLogin(work)+`,`+outlookLogin(university)+`]}`)
-	s.fake.revoked[university.OID] = true
-	code, stdout, stderr := s.run("login", "--from-outlook-cli")
-	if code != 1 {
-		t.Fatalf("exit %d", code)
-	}
-	expect(t, stdout, "ok: false\naccounts[1]{ok,account,username,mail,teams}:\n  true,Ada Work,Ada@work.example,true,true\n")
-	expectContains(t, stderr, "ada@university.example: Microsoft authentication failed (HTTP 400, invalid_grant, AADSTS50173)")
-
-	s.fake.revoked[university.OID] = false
-	expectContains(t, s.ok("login", "--from-outlook-cli"), "accounts[2]{ok,account,username,mail,teams}:")
-	expectContains(t, s.ok("accounts"), "[2]{account,name,tenant}:")
-	s.ok("teams", "chats", "--account", "university")
-
-	writeOutlookLogins(t, outlookLogin(work))
-	expectContains(t, s.ok("login", "--from-outlook-cli"), "accounts[1]{ok,account,username,mail,teams}:")
-}
-
 func TestMailReading(t *testing.T) {
 	s := newSession(t)
 	s.login(work)
@@ -336,6 +294,8 @@ func TestMailSending(t *testing.T) {
 		{"mail", "send", "-s", "x", "-m", "y"},
 		{"mail", "messages", "--limit", "201"},
 		{"mail", "read"},
+		{"mail", "delete"},
+		{"mail", "delete", "message-1", "message-2"},
 		{"mail"},
 		{"mail", "nonsense"},
 	} {
@@ -414,5 +374,50 @@ messages[3]{id,sender,sender_id,timestamp,type,reply_to,importance,subject,conte
 	}
 	if code, _, _ := s.run("teams", "send", "chat", "me", "-m", ""); code != 2 {
 		t.Fatalf("an empty message should be a usage error, got exit %d", code)
+	}
+}
+
+func TestMailDeleting(t *testing.T) {
+	s := newSession(t)
+	s.login(work)
+	s.fake.addMail("message-1", object{"parentFolderId": "folder-inbox"})
+
+	expect(t, s.ok("mail", "delete", "message-1"),
+		"deleted: true\npermanent: false\nmessage_id: message-1\nsubject: Subject message-1\n")
+	moves := s.fake.graphRequests("POST", "/me/messages/message-1/move")
+	if len(moves) != 1 || moves[0].Body["destinationId"] != "deleteditems" {
+		t.Fatalf("the message was not moved to Deleted Items exactly once: %+v", moves)
+	}
+	if len(s.fake.graphRequests("DELETE", "")) != 0 {
+		t.Fatal("deleting without --permanent removed the message")
+	}
+	expectContains(t, s.ok("mail", "read", "message-1"), "subject: Subject message-1\n")
+
+	code, _, stderr := s.run("mail", "delete", "message-1")
+	if code != 1 || !strings.Contains(stderr, "already in Deleted Items") {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if len(s.fake.graphRequests("POST", "/move")) != 1 {
+		t.Fatal("a message already in Deleted Items was moved again")
+	}
+
+	expect(t, s.ok("mail", "delete", "message-1", "--permanent"),
+		"deleted: true\npermanent: true\nmessage_id: message-1\nsubject: Subject message-1\n")
+	if len(s.fake.graphRequests("DELETE", "/me/messages/message-1")) != 1 {
+		t.Fatal("--permanent did not remove the message exactly once")
+	}
+
+	for _, gone := range [][]string{
+		{"mail", "read", "message-1"},
+		{"mail", "delete", "message-1"},
+		{"mail", "delete", "message-1", "--permanent"},
+	} {
+		code, _, stderr := s.run(gone...)
+		if code != 1 || !strings.Contains(stderr, "Microsoft Graph returned HTTP 404 (ErrorItemNotFound)") {
+			t.Fatalf("m365 %s: exit %d: %s", strings.Join(gone, " "), code, stderr)
+		}
+	}
+	if len(s.fake.graphRequests("POST", "/move"))+len(s.fake.graphRequests("DELETE", "")) != 2 {
+		t.Fatal("a missing message was deleted")
 	}
 }
