@@ -3,6 +3,8 @@
   "name": "m365-push",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
+  // Webhooks are reached over the public internet even when Cloudflare hosts them too.
+  "compatibility_flags": ["global_fetch_strictly_public"],
   "workers_dev": true,
   "durable_objects": {
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
