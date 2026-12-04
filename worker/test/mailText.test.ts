@@ -5,12 +5,12 @@ import { plainText, preview, unwrapSafelinks } from "../src/mailText";
 
 function safelink(target: string, separator = "&"): string {
   const tracking =
-    "data=05%7C02%7Cstudent%40university.example%7C6cf046b9d68746c4ff5a08df525ac816%7Cba9085d722554a2cb1cbdcb1dab5a842" +
-    "%7C0%7C0%7C639320222023653725%7CUnknown%7CTWFpbGZsb3d8eyJFbXB0eU1hcGkiOnRydWUsIlYiOiIwLjAuMDAwMCIsIlAiOiJXaW4zMiIs" +
+    "data=05%7C02%7Cstudent%40university.example%7C0123456789abcdef0123456789abcdef%7C11111111222233334444555555555555" +
+    "%7C0%7C0%7C639000000000000000%7CUnknown%7CTWFpbGZsb3d8eyJFbXB0eU1hcGkiOnRydWUsIlYiOiIwLjAuMDAwMCIsIlAiOiJXaW4zMiIs" +
     "IkFOIjoiTWFpbCIsIldUIjoyfQ%3D%3D%7C0%7C%7C%7C";
   return (
     `https://eur01.safelinks.protection.outlook.com/?url=${encodeURIComponent(target)}${separator}${tracking}` +
-    `${separator}sdata=9aYeDvLmG76b%2Bq9MmR5IbmAwj6WQsKLsIzEjhf1djkM%3D${separator}reserved=0`
+    `${separator}sdata=AAAAAAAAAAAAAAAAAAAA%2BAAAAAAAAAAAAAAAAAAAAAA%3D${separator}reserved=0`
   );
 }
 
