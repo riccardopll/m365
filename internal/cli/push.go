@@ -418,6 +418,9 @@ Each item is sent as a POST with a JSON body:
 "data" holds what "m365 mail read" or "m365 teams messages" prints for the item, and "id"
 stays the same when a delivery is repeated. A failed delivery is retried for about a day.
 
+For mail, "data" starts with "preview", the first 500 characters of what the message says,
+and "body" is plain text whose links are unwrapped from Outlook safelinks.
+
 Each request is signed with its route's secret:
 
   X-M365-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`
