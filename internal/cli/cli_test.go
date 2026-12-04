@@ -409,3 +409,8 @@ func TestMailDeleting(t *testing.T) {
 		t.Fatalf("expected a usage error, got exit %d: %s", code, stderr)
 	}
 }
+
+func TestVersion(t *testing.T) {
+	s := newSession(t)
+	expect(t, s.ok("--version"), "m365 version dev\n")
+}
