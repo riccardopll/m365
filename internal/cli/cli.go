@@ -19,6 +19,9 @@ import (
 	"github.com/riccardopll/m365/internal/teams"
 )
 
+// Version is set by the release build.
+var Version = "dev"
+
 // App carries what the commands need; tests point it at local servers.
 type App struct {
 	Auth     *auth.Manager
@@ -115,6 +118,7 @@ func (a *App) rootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "m365",
 		Short:         "Read and send Outlook mail and Microsoft Teams messages from one sign-in per account.",
+		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
