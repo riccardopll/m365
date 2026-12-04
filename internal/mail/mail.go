@@ -215,13 +215,6 @@ func (c *Client) MoveToDeletedItems(messageID string) error {
 	return err
 }
 
-// DeletePermanently does what Shift+Delete does in Outlook: the message skips Deleted Items
-// and stays recoverable only for as long as the organization retains deleted items.
-func (c *Client) DeletePermanently(messageID string) error {
-	_, err := c.request(http.MethodDelete, "/me/messages/"+url.PathEscape(messageID), nil, nil, false)
-	return err
-}
-
 type Draft struct {
 	Subject string
 	Body    string

@@ -47,14 +47,9 @@ func TestWritesAreNeverRepeated(t *testing.T) {
 	if apiErr, ok := err.(*APIError); !ok || apiErr.Status != http.StatusServiceUnavailable {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	for name, write := range map[string]func(string) error{
-		"move to Deleted Items": client.MoveToDeletedItems,
-		"permanent delete":      client.DeletePermanently,
-	} {
-		attempts = 0
-		if err := write("message-1"); err == nil || attempts != 1 {
-			t.Fatalf("a failed %s must not be repeated: attempts=%d err=%v", name, attempts, err)
-		}
+	attempts = 0
+	if err := client.MoveToDeletedItems("message-1"); err == nil || attempts != 1 {
+		t.Fatalf("a failed delete must not be repeated: attempts=%d err=%v", attempts, err)
 	}
 }
 
