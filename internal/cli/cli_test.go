@@ -383,13 +383,10 @@ func TestMailDeleting(t *testing.T) {
 	s.fake.addMail("message-1", object{"parentFolderId": "folder-inbox"})
 
 	expect(t, s.ok("mail", "delete", "message-1"),
-		"deleted: true\npermanent: false\nmessage_id: message-1\nsubject: Subject message-1\n")
+		"deleted: true\nmessage_id: message-1\nsubject: Subject message-1\n")
 	moves := s.fake.graphRequests("POST", "/me/messages/message-1/move")
 	if len(moves) != 1 || moves[0].Body["destinationId"] != "deleteditems" {
 		t.Fatalf("the message was not moved to Deleted Items exactly once: %+v", moves)
-	}
-	if len(s.fake.graphRequests("DELETE", "")) != 0 {
-		t.Fatal("deleting without --permanent removed the message")
 	}
 	expectContains(t, s.ok("mail", "read", "message-1"), "subject: Subject message-1\n")
 
@@ -397,27 +394,18 @@ func TestMailDeleting(t *testing.T) {
 	if code != 1 || !strings.Contains(stderr, "already in Deleted Items") {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
+	code, _, stderr = s.run("mail", "delete", "missing")
+	if code != 1 || !strings.Contains(stderr, "Microsoft Graph returned HTTP 404 (ErrorItemNotFound)") {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
 	if len(s.fake.graphRequests("POST", "/move")) != 1 {
-		t.Fatal("a message already in Deleted Items was moved again")
+		t.Fatal("a message was moved that should have been left alone")
+	}
+	if len(s.fake.graphRequests("DELETE", "")) != 0 {
+		t.Fatal("deleting removed a message instead of moving it")
 	}
 
-	expect(t, s.ok("mail", "delete", "message-1", "--permanent"),
-		"deleted: true\npermanent: true\nmessage_id: message-1\nsubject: Subject message-1\n")
-	if len(s.fake.graphRequests("DELETE", "/me/messages/message-1")) != 1 {
-		t.Fatal("--permanent did not remove the message exactly once")
-	}
-
-	for _, gone := range [][]string{
-		{"mail", "read", "message-1"},
-		{"mail", "delete", "message-1"},
-		{"mail", "delete", "message-1", "--permanent"},
-	} {
-		code, _, stderr := s.run(gone...)
-		if code != 1 || !strings.Contains(stderr, "Microsoft Graph returned HTTP 404 (ErrorItemNotFound)") {
-			t.Fatalf("m365 %s: exit %d: %s", strings.Join(gone, " "), code, stderr)
-		}
-	}
-	if len(s.fake.graphRequests("POST", "/move"))+len(s.fake.graphRequests("DELETE", "")) != 2 {
-		t.Fatal("a missing message was deleted")
+	if code, _, stderr := s.run("mail", "delete", "message-1", "--permanent"); code != 2 {
+		t.Fatalf("expected a usage error, got exit %d: %s", code, stderr)
 	}
 }

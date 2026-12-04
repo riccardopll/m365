@@ -270,11 +270,6 @@ func (m *microsoft) serveGraph(writer http.ResponseWriter, incoming *http.Reques
 			respond(writer, 404, itemNotFound)
 			return
 		}
-		if method == http.MethodDelete {
-			delete(m.messages, id)
-			respond(writer, 204, nil)
-			return
-		}
 		if method == http.MethodPatch {
 			for key, value := range body {
 				message[key] = value

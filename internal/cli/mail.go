@@ -253,13 +253,12 @@ func (a *App) mailCommand() *cobra.Command {
 	reply.Flags().BoolVar(&replyAsDraft, "draft", false, "Save to Drafts for review instead of sending")
 	replyBody.register(reply)
 
-	var permanent bool
 	deleteMessage := &cobra.Command{
 		Use:   "delete <message-id>",
 		Short: "Delete a message, moving it to Deleted Items",
 		Long: "Delete a message the way Outlook's Delete does: it moves to Deleted Items and " +
 			"keeps its ID, so `m365 mail read` still finds it there.\n\n" +
-			"A message that is already in Deleted Items is only removed with --permanent.",
+			"Nothing is ever removed from Deleted Items.",
 		Args: cobra.ExactArgs(1),
 		RunE: a.run(func(_ *cobra.Command, args []string) (any, error) {
 			if err := nonEmpty("the message ID", args[0]); err != nil {
@@ -273,35 +272,23 @@ func (a *App) mailCommand() *cobra.Command {
 			if err != nil {
 				return nil, err
 			}
-			if permanent {
-				err = client.DeletePermanently(args[0])
-			} else {
-				err = moveToDeletedItems(client, args[0], message)
-			}
+			deletedItems, err := client.GetFolder("deleteditems")
 			if err != nil {
 				return nil, err
 			}
-			return record(field("deleted", true), field("permanent", permanent),
-				field("message_id", args[0]), field("subject", message["subject"])), nil
+			if folderID, _ := deletedItems["id"].(string); folderID != "" && folderID == message["parentFolderId"] {
+				return nil, config.Errorf("That message is already in Deleted Items.")
+			}
+			if err := client.MoveToDeletedItems(args[0]); err != nil {
+				return nil, err
+			}
+			return record(field("deleted", true), field("message_id", args[0]),
+				field("subject", message["subject"])), nil
 		}),
 	}
-	deleteMessage.Flags().BoolVar(&permanent, "permanent", false,
-		"Skip Deleted Items, as Shift+Delete does in Outlook")
 
 	return group("mail", "Read, search, send, and delete Outlook mail",
 		folders, messages, search, read, send, reply, deleteMessage)
-}
-
-func moveToDeletedItems(client *mail.Client, messageID string, message map[string]any) error {
-	deletedItems, err := client.GetFolder("deleteditems")
-	if err != nil {
-		return err
-	}
-	if folderID, _ := deletedItems["id"].(string); folderID != "" && folderID == message["parentFolderId"] {
-		return config.Errorf("That message is already in Deleted Items. " +
-			"Pass --permanent to remove it from there.")
-	}
-	return client.MoveToDeletedItems(messageID)
 }
 
 // deliver sends a draft once and checks that Outlook shows it as sent. A send is never
