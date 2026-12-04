@@ -41,6 +41,7 @@ const DELIVERIES_PER_RUN = 8;
 const CONVERSATIONS_PER_POLL = 8;
 const CATCH_UP_LIMIT = 50;
 const DELIVERIES_KEPT = 100;
+const REFUSAL_EXCERPT = 300;
 const SEEN_KEPT = 14 * 24 * HOUR;
 
 const MESSAGE_FIELDS =
@@ -156,6 +157,8 @@ type OutboxRow = {
   created: number;
   attempts: number;
 };
+
+type WebhookAnswer = { accepted: boolean; summary: string };
 
 /** Which message each Teams conversation was last seen at. */
 type TeamsCursor = { since: number; seen: Record<string, number> };
@@ -647,9 +650,9 @@ export class Hub extends DurableObject<Env> {
         created: new Date(item.created).toISOString(),
         data,
       };
-      const status = await this.post(route, event);
-      if (status >= 200 && status <= 299) return finish("delivered", `HTTP ${status}`);
-      failure = `the webhook returned HTTP ${status}`;
+      const answer = await this.post(route, event);
+      if (answer.accepted) return finish("delivered", answer.summary);
+      failure = `the webhook returned ${answer.summary}`;
     } catch (error) {
       failure = describe(error);
     }
@@ -684,7 +687,7 @@ export class Hub extends DurableObject<Env> {
   }
 
   /** Posts a signed event to a webhook and returns the HTTP status. */
-  private async post(route: RouteRow, event: PushEvent): Promise<number> {
+  private async post(route: RouteRow, event: PushEvent): Promise<WebhookAnswer> {
     const body = JSON.stringify(event);
     const response = await fetch(route.url, {
       method: "POST",
@@ -697,8 +700,14 @@ export class Hub extends DurableObject<Env> {
       redirect: "manual",
       signal: AbortSignal.timeout(WEBHOOK_TIMEOUT),
     });
-    await response.body?.cancel();
-    return response.status;
+    const accepted = response.status >= 200 && response.status <= 299;
+    if (accepted) {
+      await response.body?.cancel();
+      return { accepted, summary: `HTTP ${response.status}` };
+    }
+    // What a webhook says when it refuses an event is the only clue to why.
+    const said = (await response.text()).replace(/\s+/g, " ").trim().slice(0, REFUSAL_EXCERPT);
+    return { accepted, summary: `HTTP ${response.status}${said ? `: ${said}` : ""}` };
   }
 
   private prune(): void {
@@ -882,9 +891,9 @@ export class Hub extends DurableObject<Env> {
     let delivered = false;
     let detail: string;
     try {
-      const status = await this.post(route, event);
-      delivered = status >= 200 && status <= 299;
-      detail = `HTTP ${status}`;
+      const answer = await this.post(route, event);
+      delivered = answer.accepted;
+      detail = answer.summary;
     } catch (error) {
       detail = describe(error);
     }

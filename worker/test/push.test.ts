@@ -180,7 +180,7 @@ describe("mail", () => {
     const failed = await waitFor("the failed attempt", async () =>
       (await worker.status()).deliveries.find((each: any) => each.account === "retry@example.com"),
     );
-    expect(failed).toMatchObject({ outcome: "retrying", detail: "the webhook returned HTTP 500" });
+    expect(failed).toMatchObject({ outcome: "retrying", detail: 'the webhook returned HTTP 500: {"error": "refused by the receiver"}' });
     await worker.tick();
     expect(world.deliveriesTo("retry@example.com/mail")).toEqual([]);
 
@@ -411,6 +411,10 @@ describe("status and test events", () => {
     const [delivery] = world.deliveriesTo("probe@example.com/mail");
     expect(delivery!.event).toMatchObject({ id: sent.body.event_id, kind: "mail", account: "probe@example.com", test: true });
     expect(delivery!.signature).toBe(expectedSignature(SECRET, delivery!));
+    world.receiverStatuses.set("probe@example.com/mail", [401]);
+    const refused = await worker.admin("POST", "test/probe@example.com/mail", {});
+    expect(refused.body).toMatchObject({ delivered: false, detail: 'HTTP 401: {"error": "refused by the receiver"}' });
+    expect((await worker.status()).pending).toBe(0);
     const unrouted = await worker.admin("POST", "test/probe@example.com/teams", {});
     expect(unrouted.status).toBe(409);
   });

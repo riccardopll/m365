@@ -178,7 +178,7 @@ export class FakeWorld {
         event: JSON.parse(body),
       });
     }
-    response.writeHead(status).end();
+    response.writeHead(status).end(status === 200 ? undefined : `{"error":\n  "refused by the receiver"}`);
   }
 
   private accountFor(request: IncomingMessage, prefix: string): { account: FakeAccount; token: string } | undefined {
