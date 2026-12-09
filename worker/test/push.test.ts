@@ -463,7 +463,7 @@ describe("teams", () => {
   const group = "19:group@thread.v2";
   const groupChat = { productThreadType: "Chat", topic: "Deploys" };
   const channel = "19:channel@thread.tacv2";
-  const uatChannel = { productThreadType: "TeamsStandardChannel", topic: "UAT" };
+  const uatChannel = { productThreadType: "TeamsPrivateChannel", spaceThreadTopic: "UAT" };
   const mention = (mri: string, mentionType = "person") => ({
     mentions: JSON.stringify([{ "@type": "http://schema.skype.com/Mention", itemid: 0, mri, mentionType, displayName: "Someone" }]),
   });
@@ -486,8 +486,9 @@ describe("teams", () => {
     account.addChatMessage(channel, message(4014, inMentionedThread), uatChannel);
     await worker.tick();
 
-    const forwarded = world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data.id);
-    expect(forwarded.sort()).toEqual(["4002", "4011", "4013", "4014"]);
+    const forwarded = world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data);
+    expect(forwarded.map((data) => data.id).sort()).toEqual(["4002", "4011", "4013", "4014"]);
+    expect(forwarded.find((data) => data.id === "4011").chat).toMatchObject({ name: "UAT", type: "TeamsPrivateChannel" });
     const status = await worker.status();
     const skipped = status.skipped.filter((each: any) => each.account === name).map((each: any) => each.detail);
     expect(skipped.sort()).toEqual([

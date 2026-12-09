@@ -112,10 +112,11 @@ function threadType(conversation: Json): unknown {
 /** A Teams message in the shape `m365 teams messages` prints, with the chat it belongs to. */
 export function teamsData(conversation: Json, message: Json): Json {
   const properties = object(message.properties);
+  const thread = object(conversation.threadProperties);
   const sender = message.imdisplayname || message.fromDisplayNameInToken || null;
   return {
     chat: {
-      name: object(conversation.threadProperties).topic || sender || conversation.id || null,
+      name: thread.topic || thread.spaceThreadTopic || sender || conversation.id || null,
       id: conversation.id ?? null,
       type: threadType(conversation),
     },
