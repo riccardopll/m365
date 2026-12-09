@@ -1,23 +1,31 @@
 import { DurableObject } from "cloudflare:workers";
 
 import {
+  type EventKind,
   eventId,
+  isDirectChat,
+  isFromAccount,
   isKind,
   isNewMessageForAccount,
   isWatchedConversation,
   type Kind,
   mailData,
+  mentionsAccount,
   numericId,
   type PushEvent,
   secretsMatch,
   signature,
+  signInAlert,
   teamsData,
+  teamsSkipReason,
+  threadOf,
 } from "./events";
 import {
   describe,
   endpoints,
   graph,
   MicrosoftError,
+  needsNewSignIn,
   renewGraphToken,
   renewTeamsAccess,
   type TeamsAccess,
@@ -40,9 +48,13 @@ const DELIVERY_RETRIES = [1, 5, 15, 60, 180, 360, 720].map((minutes) => minutes 
 const DELIVERIES_PER_RUN = 8;
 const CONVERSATIONS_PER_POLL = 8;
 const CATCH_UP_LIMIT = 50;
-const DELIVERIES_KEPT = 100;
+const DELIVERIES_KEPT = 400;
 const REFUSAL_EXCERPT = 300;
 const SEEN_KEPT = 14 * 24 * HOUR;
+const THREADS_KEPT = 90 * 24 * HOUR;
+const SKIPPED_SHOWN = 20;
+/** A sign-in that keeps failing and recovering must not wake a receiver over and over. */
+const ALERTS_PER_DAY = 6;
 
 const MESSAGE_FIELDS =
   "id,conversationId,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo," +
@@ -112,7 +124,27 @@ const SCHEMA = `
     detail TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS threads (
+    account TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    root TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (account, conversation, root)
+  );
+  CREATE TABLE IF NOT EXISTS sign_in_failures (
+    account TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    error TEXT NOT NULL,
+    PRIMARY KEY (account, resource)
+  );
 `;
+
+/** The two credentials a sign-in is renewed into; Microsoft can refuse either one. */
+type Resource = "graph" | "teams";
+
+const TEAMS_UNFILTERED = "all chats and channels";
+const TEAMS_FILTERED = "direct chats, mentions of the account, and its threads";
 
 type Json = Record<string, unknown>;
 
@@ -151,7 +183,7 @@ type SubscriptionRow = {
 type OutboxRow = {
   seq: number;
   account: string;
-  kind: Kind;
+  kind: EventKind;
   item_id: string;
   data: string | null;
   created: number;
@@ -305,7 +337,7 @@ export class Hub extends DurableObject<Env> {
   }
 
   /** Queues an item for delivery unless it was already queued or delivered. */
-  private enqueue(account: string, kind: Kind, itemId: string, data: Json | null): void {
+  private enqueue(account: string, kind: EventKind, itemId: string, data: Json | null): void {
     const now = Date.now();
     const fresh = this.sql.exec(
       "INSERT OR IGNORE INTO seen (account, kind, item_id, at) VALUES (?, ?, ?, ?)",
@@ -342,7 +374,7 @@ export class Hub extends DurableObject<Env> {
   private async graphToken(account: string, forceRenewal = false): Promise<string> {
     const row = this.account(account);
     if (!forceRenewal && row.graph_token && row.graph_expires - Date.now() > TOKEN_MARGIN) return row.graph_token;
-    const tokens = await renewGraphToken(this.urls, this.signIn(row));
+    const tokens = await this.renewing(account, "graph", () => renewGraphToken(this.urls, this.signIn(row)));
     this.sql.exec(
       "UPDATE accounts SET refresh_token = ?, graph_token = ?, graph_expires = ? WHERE account = ?",
       tokens.refreshToken,
@@ -351,6 +383,71 @@ export class Hub extends DurableObject<Env> {
       account,
     );
     return tokens.accessToken;
+  }
+
+  /** Runs a renewal and keeps track of whether Microsoft still accepts the account's sign-in. */
+  private async renewing<T>(account: string, resource: Resource, renewal: () => Promise<T>): Promise<T> {
+    let renewed: T;
+    try {
+      renewed = await renewal();
+    } catch (error) {
+      if (needsNewSignIn(error)) this.signInFailed(account, resource, error.message);
+      throw error;
+    }
+    this.signInWorks(account, resource);
+    return renewed;
+  }
+
+  /** Alerts the account's webhooks the first time Microsoft refuses its sign-in. */
+  private signInFailed(account: string, resource: Resource, error: string): void {
+    const since = Date.now();
+    const alreadyFailing = this.sql.exec("SELECT 1 FROM sign_in_failures WHERE account = ?", account).toArray().length > 0;
+    this.sql.exec(
+      "INSERT OR IGNORE INTO sign_in_failures (account, resource, since, error) VALUES (?, ?, ?, ?)",
+      account,
+      resource,
+      since,
+      error,
+    );
+    if (!alreadyFailing) this.alert(account, "sign_in_failed", since, error);
+  }
+
+  /** Alerts the account's webhooks once every credential that had failed works again. */
+  private signInWorks(account: string, resource: Resource): void {
+    const failures = this.sql
+      .exec<{ resource: string; since: number }>("SELECT resource, since FROM sign_in_failures WHERE account = ?", account)
+      .toArray();
+    if (!failures.some((failure) => failure.resource === resource)) return;
+    this.sql.exec("DELETE FROM sign_in_failures WHERE account = ? AND resource = ?", account, resource);
+    // Mail that waited for the sign-in is due again.
+    void this.ctx.storage.setAlarm(Date.now());
+    if (failures.length === 1) this.alert(account, "sign_in_restored", Math.min(...failures.map((failure) => failure.since)));
+  }
+
+  /** Queues an alert for each webhook the account's items go to. */
+  private alert(account: string, alert: "sign_in_failed" | "sign_in_restored", since: number, error?: string): void {
+    const subscribed = this.sql
+      .exec<{ kind: string }>("SELECT kind FROM subscriptions WHERE account = ? ORDER BY kind", account)
+      .toArray()
+      .map((subscription) => subscription.kind);
+    const routes = this.sql.exec<RouteRow>("SELECT * FROM routes WHERE account = ? ORDER BY kind", account).toArray();
+    const today = this.sql
+      .exec<{ sent: number }>(
+        "SELECT COUNT(*) AS sent FROM seen WHERE account = ? AND kind = 'alert' AND at > ?",
+        account,
+        Date.now() - 24 * HOUR,
+      )
+      .one().sent;
+    if (today >= ALERTS_PER_DAY) {
+      return this.log(account, "alert", alert, "dropped", `not sent: ${ALERTS_PER_DAY} alerts already went out in the last day`);
+    }
+    const told = new Set<string>();
+    for (const route of routes) {
+      if (told.has(route.url)) continue;
+      told.add(route.url);
+      // The item names the route whose webhook and secret the alert is sent with.
+      this.enqueue(account, "alert", `${route.kind}/${alert}/${since}`, signInAlert(account, alert, since, subscribed, error));
+    }
   }
 
   /** Calls Graph for an account, renewing its token once if Graph rejects it. */
@@ -375,7 +472,7 @@ export class Hub extends DurableObject<Env> {
       };
     }
     try {
-      const access = await renewTeamsAccess(this.urls, this.signIn(row));
+      const access = await this.renewing(account, "teams", () => renewTeamsAccess(this.urls, this.signIn(row)));
       this.sql.exec(
         `UPDATE accounts SET refresh_token = ?, skype_token = ?, skype_expires = ?, sender_id = ?, message_host = ?
          WHERE account = ?`,
@@ -577,6 +674,7 @@ export class Hub extends DurableObject<Env> {
       return;
     }
     const cursor = JSON.parse(subscription.cursor) as TeamsCursor;
+    const filtered = !this.isUnfiltered(account);
     const changed = conversations
       .filter((conversation) => latest(conversation) > (cursor.seen[String(conversation.id)] ?? cursor.since))
       .slice(0, CONVERSATIONS_PER_POLL);
@@ -587,16 +685,54 @@ export class Hub extends DurableObject<Env> {
         account,
         `/v1/users/ME/conversations/${encodeURIComponent(id)}/messages?pageSize=50&view=msnp24Equivalent`,
       );
-      const fresh = objects(page.messages)
+      const messages = objects(page.messages);
+      if (filtered) this.rememberAccountsThreads(account, conversation, messages, access.senderId);
+      const fresh = messages
         .filter((message) => (numericId(message.id) ?? 0) > known)
         .sort((left, right) => (numericId(left.id) ?? 0) - (numericId(right.id) ?? 0));
       for (const message of fresh) {
         if (!isNewMessageForAccount(conversation, message, access.senderId)) continue;
-        this.enqueue(account, "teams", `${id}/${String(message.id)}`, teamsData(conversation, message));
+        const itemId = `${id}/${String(message.id)}`;
+        const data = teamsData(conversation, message);
+        const skipped =
+          filtered && teamsSkipReason(conversation, message, access.senderId, this.isAccountsThread(account, id, message));
+        if (skipped) {
+          const where = `${String(data.sender ?? "someone")} in ${String((data.chat as Json).name)}`;
+          this.log(account, "teams", await eventId(account, "teams", itemId), "skipped", `${where}: ${skipped}`);
+          continue;
+        }
+        this.enqueue(account, "teams", itemId, data);
       }
       cursor.seen[id] = Math.max(latest(conversation), ...fresh.map((message) => numericId(message.id) ?? 0));
       this.saveTeamsCursor(account, cursor);
     }
+  }
+
+  private isUnfiltered(account: string): boolean {
+    return this.setting(`teams_unfiltered:${account}`) !== undefined;
+  }
+
+  /** Remembers the threads the account wrote in or was mentioned in, so later replies there count. */
+  private rememberAccountsThreads(account: string, conversation: Json, messages: Json[], senderId: string): void {
+    if (isDirectChat(conversation)) return;
+    for (const message of messages) {
+      if (!isFromAccount(message, senderId) && !mentionsAccount(message, senderId)) continue;
+      this.sql.exec(
+        "INSERT OR REPLACE INTO threads (account, conversation, root, at) VALUES (?, ?, ?, ?)",
+        account,
+        String(conversation.id),
+        threadOf(message),
+        Date.now(),
+      );
+    }
+  }
+
+  private isAccountsThread(account: string, conversation: string, message: Json): boolean {
+    return (
+      this.sql
+        .exec("SELECT 1 FROM threads WHERE account = ? AND conversation = ? AND root = ?", account, conversation, threadOf(message))
+        .toArray().length > 0
+    );
   }
 
   private saveTeamsCursor(account: string, cursor: TeamsCursor): void {
@@ -610,8 +746,15 @@ export class Hub extends DurableObject<Env> {
   // Delivery
 
   private async deliverDue(): Promise<void> {
+    // Mail has to be fetched with the account's sign-in, so it waits while Microsoft refuses that.
     const due = this.sql
-      .exec<OutboxRow>("SELECT * FROM outbox WHERE next_attempt <= ? ORDER BY seq LIMIT ?", Date.now(), DELIVERIES_PER_RUN + 1)
+      .exec<OutboxRow>(
+        `SELECT * FROM outbox WHERE next_attempt <= ?
+           AND NOT (kind = 'mail' AND account IN (SELECT account FROM sign_in_failures WHERE resource = 'graph'))
+         ORDER BY seq LIMIT ?`,
+        Date.now(),
+        DELIVERIES_PER_RUN + 1,
+      )
       .toArray();
     for (const item of due.slice(0, DELIVERIES_PER_RUN)) {
       await this.deliver(item);
@@ -619,7 +762,7 @@ export class Hub extends DurableObject<Env> {
     if (due.length > DELIVERIES_PER_RUN) await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
 
-  private log(account: string, kind: Kind, id: string, outcome: string, detail: string): void {
+  private log(account: string, kind: EventKind, id: string, outcome: string, detail: string): void {
     this.sql.exec(
       "INSERT INTO deliveries (at, account, kind, event_id, outcome, detail) VALUES (?, ?, ?, ?, ?, ?)",
       Date.now(),
@@ -637,7 +780,8 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("DELETE FROM outbox WHERE seq = ?", item.seq);
       this.log(item.account, item.kind, id, outcome, detail);
     };
-    const route = this.route(item.account, item.kind);
+    const routeKind = item.kind === "alert" ? (item.item_id.split("/")[0] ?? "") : item.kind;
+    const route = isKind(routeKind) ? this.route(item.account, routeKind) : undefined;
     if (!route) return finish("dropped", "no route is set for this account and kind");
     let failure: string;
     try {
@@ -654,6 +798,10 @@ export class Hub extends DurableObject<Env> {
       if (answer.accepted) return finish("delivered", answer.summary);
       failure = `the webhook returned ${answer.summary}`;
     } catch (error) {
+      if (needsNewSignIn(error)) {
+        // Retrying cannot fix a refused sign-in, so the item keeps its attempts and waits for the next one.
+        return this.log(item.account, item.kind, id, "waiting", "paused until the account signs in again");
+      }
       failure = describe(error);
     }
     const wait = DELIVERY_RETRIES[item.attempts];
@@ -712,6 +860,7 @@ export class Hub extends DurableObject<Env> {
 
   private prune(): void {
     this.sql.exec("DELETE FROM seen WHERE at < ?", Date.now() - SEEN_KEPT);
+    this.sql.exec("DELETE FROM threads WHERE at < ?", Date.now() - THREADS_KEPT);
     this.sql.exec(
       "DELETE FROM deliveries WHERE seq <= (SELECT MAX(seq) FROM deliveries) - ?",
       DELIVERIES_KEPT,
@@ -809,6 +958,11 @@ export class Hub extends DurableObject<Env> {
     this.account(account);
     const existing = this.subscription(account, kind);
     if (kind === "teams") {
+      if (text(body, "unfiltered") === "true") {
+        this.sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, 'true')", `teams_unfiltered:${account}`);
+      } else {
+        this.sql.exec("DELETE FROM settings WHERE key = ?", `teams_unfiltered:${account}`);
+      }
       if (!existing) {
         this.sql.exec(
           "INSERT INTO subscriptions (account, kind, watching) VALUES (?, 'teams', 'all chats and channels')",
@@ -864,9 +1018,17 @@ export class Hub extends DurableObject<Env> {
   private forget(account: string, kind: Kind): void {
     this.sql.exec("DELETE FROM subscriptions WHERE account = ? AND kind = ?", account, kind);
     this.sql.exec("DELETE FROM outbox WHERE account = ? AND kind = ?", account, kind);
+    this.sql.exec("DELETE FROM sign_in_failures WHERE account = ? AND resource = ?", account, kind === "mail" ? "graph" : "teams");
+    if (kind === "teams") {
+      this.sql.exec("DELETE FROM threads WHERE account = ?", account);
+      this.sql.exec("DELETE FROM settings WHERE key = ?", `teams_unfiltered:${account}`);
+    }
     const remaining = this.sql.exec("SELECT 1 FROM subscriptions WHERE account = ?", account).toArray().length;
     // The Worker keeps a sign-in only for as long as it needs it.
-    if (!remaining) this.sql.exec("DELETE FROM accounts WHERE account = ?", account);
+    if (!remaining) {
+      this.sql.exec("DELETE FROM accounts WHERE account = ?", account);
+      this.sql.exec("DELETE FROM sign_in_failures WHERE account = ?", account);
+    }
   }
 
   private async unsubscribe(account: string, kind: Kind): Promise<Response> {
@@ -906,7 +1068,12 @@ export class Hub extends DurableObject<Env> {
       account: subscription.account,
       kind: subscription.kind,
       source: subscription.kind === "mail" ? "graph change notifications" : "polled every minute",
-      watching: subscription.watching,
+      watching:
+        subscription.kind === "mail"
+          ? subscription.watching
+          : this.isUnfiltered(subscription.account)
+            ? TEAMS_UNFILTERED
+            : TEAMS_FILTERED,
       subscription_id: subscription.graph_id,
       expires: iso(subscription.expires),
       last_ok: iso(subscription.last_ok),
@@ -926,18 +1093,24 @@ export class Hub extends DurableObject<Env> {
     return this.sql.exec<{ pending: number }>("SELECT COUNT(*) AS pending FROM outbox").one().pending;
   }
 
+  private logged(which: string, limit: number): Json[] {
+    return this.sql
+      .exec<{ at: number }>(
+        `SELECT at, account, kind, event_id, outcome, detail FROM deliveries WHERE ${which} ORDER BY seq DESC LIMIT ?`,
+        limit,
+      )
+      .toArray()
+      .map((entry) => ({ ...entry, at: iso(entry.at) }));
+  }
+
   private status(): Json {
     return {
       accounts: this.sql.exec("SELECT account, display_name FROM accounts ORDER BY account").toArray(),
       routes: this.sql.exec("SELECT account, kind, url FROM routes ORDER BY account, kind").toArray(),
       subscriptions: this.subscriptionStatuses(),
       pending: this.pending(),
-      deliveries: this.sql
-        .exec<{ at: number }>(
-          "SELECT at, account, kind, event_id, outcome, detail FROM deliveries ORDER BY seq DESC LIMIT 20",
-        )
-        .toArray()
-        .map((delivery) => ({ ...delivery, at: iso(delivery.at) })),
+      deliveries: this.logged("outcome != 'skipped'", 20),
+      skipped: this.logged("outcome = 'skipped'", SKIPPED_SHOWN),
     };
   }
 }

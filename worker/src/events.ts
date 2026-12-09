@@ -6,11 +6,14 @@ export function isKind(value: string): value is Kind {
   return value === "mail" || value === "teams";
 }
 
+/** An alert tells an account's webhook that forwarding for that account broke or resumed. */
+export type EventKind = Kind | "alert";
+
 /** What a webhook receives for each new item. */
 export interface PushEvent {
   /** Stable for an item, so a receiver can ignore a repeated delivery. */
   id: string;
-  kind: Kind;
+  kind: EventKind;
   account: string;
   /** When the Worker first saw the item. */
   created: string;
@@ -22,7 +25,7 @@ function hex(bytes: ArrayBuffer): string {
   return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function eventId(account: string, kind: Kind, itemId: string): Promise<string> {
+export async function eventId(account: string, kind: EventKind, itemId: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${account}\n${kind}\n${itemId}`));
   return `evt_${hex(digest).slice(0, 32)}`;
 }
@@ -149,6 +152,89 @@ export function isNewMessageForAccount(conversation: Json, message: Json, sender
   const type = typeof message.messagetype === "string" ? message.messagetype : "";
   if (type !== "Text" && !type.startsWith("RichText")) return false;
   if (object(message.properties).deletetime) return false;
-  const fromSelf = typeof message.from === "string" && message.from.endsWith(`/${senderId}`);
-  return !fromSelf || conversation.id === SELF_CHAT_ID;
+  return !isFromAccount(message, senderId) || conversation.id === SELF_CHAT_ID;
+}
+
+/** The sender's Teams ID: `8:…` for a person, `28:…` for an app or bot. */
+function senderOf(message: Json): string {
+  return typeof message.from === "string" ? (message.from.split("/").pop() ?? "") : "";
+}
+
+export function isFromAccount(message: Json, senderId: string): boolean {
+  return senderOf(message) === senderId;
+}
+
+/** A chat between two people, or the account's notes to self. */
+export function isDirectChat(conversation: Json): boolean {
+  const id = typeof conversation.id === "string" ? conversation.id : "";
+  return id === SELF_CHAT_ID || id.endsWith("@unq.gbl.spaces") || threadType(conversation) === "OneToOneChat";
+}
+
+/**
+ * Whether a message @mentions the account itself. A mention of everyone, a team, a channel
+ * or a tag names that group instead of a person, so it does not count.
+ */
+export function mentionsAccount(message: Json, senderId: string): boolean {
+  const listed = object(message.properties).mentions;
+  let mentions: unknown = listed;
+  if (typeof listed === "string") {
+    try {
+      mentions = JSON.parse(listed);
+    } catch {
+      return false;
+    }
+  }
+  const own = senderId.toLowerCase();
+  return Array.isArray(mentions) && mentions.some((mention) => String(object(mention).mri).toLowerCase() === own);
+}
+
+/** The message that started the thread a message belongs to; a message outside a thread starts its own. */
+export function threadOf(message: Json): string {
+  const linked = /;messageid=(\d+)/.exec(typeof message.conversationLink === "string" ? message.conversationLink : "");
+  return String(message.rootMessageId || linked?.[1] || message.id);
+}
+
+/**
+ * Why a message is not worth waking its receiver for, or undefined when it is: a message a
+ * person wrote in a direct chat, one that mentions the account, or one in a thread the
+ * account wrote in or was mentioned in.
+ */
+export function teamsSkipReason(
+  conversation: Json,
+  message: Json,
+  senderId: string,
+  inAccountsThread: boolean,
+): string | undefined {
+  if (!senderOf(message).startsWith("8:")) return "sent by an app or bot";
+  if (isDirectChat(conversation) || mentionsAccount(message, senderId) || inAccountsThread) return undefined;
+  return "does not mention the account and is not in one of its threads";
+}
+
+/** What an alert event carries. The preview comes first, as it does for mail. */
+export function signInAlert(
+  account: string,
+  alert: "sign_in_failed" | "sign_in_restored",
+  since: number,
+  subscribed: string[],
+  error?: string,
+): Json {
+  const resubscribe = `m365 push subscribe --account ${account} --kind ${subscribed.join(",") || "mail"}`;
+  if (alert === "sign_in_restored") {
+    return {
+      preview: `m365 push can sign in to ${account} again. What arrived meanwhile is being forwarded now.`,
+      alert,
+      failed_since: new Date(since).toISOString(),
+      affected: subscribed,
+    };
+  }
+  return {
+    preview:
+      `m365 push can no longer sign in to ${account}, so nothing new from it is being forwarded. ` +
+      `Its owner has to run \`m365 login\` for that account, then \`${resubscribe}\`.`,
+    alert,
+    failed_since: new Date(since).toISOString(),
+    affected: subscribed,
+    error: error ?? null,
+    fix: ["m365 login", resubscribe],
+  };
 }

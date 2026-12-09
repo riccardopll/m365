@@ -109,7 +109,7 @@ export class FakeAccount {
   }
 
   /** Puts a message in a chat, as Teams would when someone writes there. */
-  addChatMessage(conversationId: string, message: Json, thread: Json = { productThreadType: "Chat" }): void {
+  addChatMessage(conversationId: string, message: Json, thread: Json = { productThreadType: "OneToOneChat" }): void {
     const messages = this.chatMessages.get(conversationId) ?? [];
     messages.unshift(message);
     this.chatMessages.set(conversationId, messages);

@@ -34,14 +34,17 @@ type workerStatus struct {
 	} `json:"routes"`
 	Subscriptions []subscriptionStatus `json:"subscriptions"`
 	Pending       int                  `json:"pending"`
-	Deliveries    []struct {
-		At      string `json:"at"`
-		Account string `json:"account"`
-		Kind    string `json:"kind"`
-		EventID string `json:"event_id"`
-		Outcome string `json:"outcome"`
-		Detail  string `json:"detail"`
-	} `json:"deliveries"`
+	Deliveries    []loggedEvent        `json:"deliveries"`
+	Skipped       []loggedEvent        `json:"skipped"`
+}
+
+type loggedEvent struct {
+	At      string `json:"at"`
+	Account string `json:"account"`
+	Kind    string `json:"kind"`
+	EventID string `json:"event_id"`
+	Outcome string `json:"outcome"`
+	Detail  string `json:"detail"`
 }
 
 func optional(value *string) any {
@@ -137,7 +140,7 @@ func (a *App) pushCommand() *cobra.Command {
 
 	status := &cobra.Command{
 		Use:   "status",
-		Short: "Show routes, subscriptions, and recent deliveries",
+		Short: "Show routes, subscriptions, recent deliveries, and what was skipped",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
 			client, err := a.pushClient()
@@ -159,12 +162,18 @@ func (a *App) pushCommand() *cobra.Command {
 					field("kind", delivery.Kind), field("outcome", delivery.Outcome),
 					field("detail", delivery.Detail), field("event_id", delivery.EventID))
 			}
+			skipped := make([]any, len(status.Skipped))
+			for i, entry := range status.Skipped {
+				skipped[i] = record(field("at", entry.At), field("account", entry.Account),
+					field("kind", entry.Kind), field("detail", entry.Detail), field("event_id", entry.EventID))
+			}
 			return record(
 				field("worker", client.Connection.URL),
 				field("routes", routes),
 				field("subscriptions", subscriptionRecords(status.Subscriptions)),
 				field("pending_deliveries", status.Pending),
 				field("recent_deliveries", deliveries),
+				field("recent_skipped", skipped),
 			), nil
 		}),
 	}
@@ -222,12 +231,16 @@ func (a *App) pushCommand() *cobra.Command {
 
 	var subscribeKinds []string
 	var folder string
+	var unfiltered bool
 	subscribe := &cobra.Command{
 		Use:   "subscribe",
 		Short: "Start pushing an account's new mail or Teams messages",
 		Long: "Start pushing an account's new mail or Teams messages.\n\nThis hands the account's " +
 			"sign-in to the Worker, which then creates and renews the subscriptions on its own. " +
-			"Run it again after `m365 login` to hand over a new sign-in.",
+			"Run it again after `m365 login` to hand over a new sign-in.\n\nFrom Teams, only what " +
+			"concerns the account is pushed: messages people write in direct chats, messages that " +
+			"@mention the account itself, and messages in threads it wrote in or was mentioned in. " +
+			"The rest is listed by `m365 push status`. Pass --unfiltered to push every message.",
 		Args: cobra.NoArgs,
 		RunE: a.run(func(command *cobra.Command, _ []string) (any, error) {
 			selected, err := kinds(subscribeKinds)
@@ -242,6 +255,9 @@ func (a *App) pushCommand() *cobra.Command {
 			for _, kind := range selected {
 				requests[kind] = map[string]string{}
 				if kind != "mail" {
+					if unfiltered {
+						requests[kind]["unfiltered"] = "true"
+					}
 					continue
 				}
 				mailClient, _, err := a.mailClient(false)
@@ -283,6 +299,8 @@ func (a *App) pushCommand() *cobra.Command {
 	kindFlag(subscribe, &subscribeKinds)
 	subscribe.Flags().StringVar(&folder, "folder", "inbox",
 		"Mail folder to watch: a path, ID, or inbox/drafts/sent/deleted/junk/archive")
+	subscribe.Flags().BoolVar(&unfiltered, "unfiltered", false,
+		"Push every Teams message, including group chats, channels, and bots")
 
 	var unsubscribeKinds []string
 	unsubscribe := &cobra.Command{
@@ -420,6 +438,11 @@ stays the same when a delivery is repeated. A failed delivery is retried for abo
 
 For mail, "data" starts with "preview", the first 500 characters of what the message says,
 and "body" is plain text whose links are unwrapped from Outlook safelinks.
+
+When Microsoft refuses an account's sign-in until its owner signs in again, the account's
+webhooks receive one event of kind "alert" whose "data" has "alert": "sign_in_failed", and
+one with "sign_in_restored" when it works again. Mail that arrives in between is kept and
+sent after the new sign-in.
 
 Each request is signed with its route's secret:
 

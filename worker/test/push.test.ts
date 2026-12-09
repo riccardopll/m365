@@ -290,6 +290,76 @@ describe("mail", () => {
     expect(account.renewedSubscriptions).toHaveLength(1);
   });
 
+  it("alerts the account's webhook once when its sign-in is refused, holds its mail, and says when it is back", async () => {
+    const name = "alert@example.com";
+    const { account } = await subscribe(name, "mail");
+    const webhook = `${name}/mail`;
+    await worker.admin("PUT", `routes/${name}/teams`, { url: world.webhook(webhook), secret: SECRET });
+    account.revoked = true;
+    account.rejectedTokens.add(`graph:${name}:${account.renewals}`);
+    account.addMail("message-1");
+    await worker.notify(onlySubscription(account), { resourceData: { id: "message-1" } });
+
+    const [alert] = await waitFor("the alert", () => world.deliveriesTo(webhook).length > 0 && world.deliveriesTo(webhook));
+    expect(alert!.signature).toBe(expectedSignature(SECRET, alert!));
+    expect(alert!.event).toMatchObject({
+      kind: "alert",
+      account: name,
+      data: {
+        alert: "sign_in_failed",
+        affected: ["mail"],
+        error: "Microsoft authentication failed (HTTP 400, invalid_grant, AADSTS50173). Run `m365 login`, then `m365 push subscribe` again.",
+        fix: ["m365 login", `m365 push subscribe --account ${name} --kind mail`],
+      },
+    });
+    expect(Object.keys(alert!.event.data)[0]).toBe("preview");
+    expect(alert!.event.data.preview).toContain(`can no longer sign in to ${name}`);
+
+    account.addMail("message-2");
+    await worker.notify(onlySubscription(account), { resourceData: { id: "message-2" } });
+    await worker.tick();
+    await worker.admin("POST", "renew", {});
+    expect((await worker.admin("POST", "retry", {})).body).toEqual({ pending: 2 });
+    expect(world.deliveriesTo(webhook)).toHaveLength(1);
+    const logged = (await worker.status()).deliveries.filter((each: any) => each.account === name);
+    expect(logged.map((each: any) => `${each.kind} ${each.outcome}`).sort()).toEqual(["alert delivered", "mail waiting"]);
+
+    account.revoked = false;
+    await subscribe(name, "mail");
+    const after = await waitFor("the recovery", () => world.deliveriesTo(webhook).length === 4 && world.deliveriesTo(webhook));
+    expect(after.slice(1).map((delivery) => delivery.event.data.alert ?? delivery.event.data.id).sort()).toEqual([
+      "message-1",
+      "message-2",
+      "sign_in_restored",
+    ]);
+    expect((await worker.status()).pending).toBe(0);
+  });
+
+  it("stops alerting an account whose sign-in keeps failing and recovering", async () => {
+    const name = "flapping@example.com";
+    const account = world.account(name);
+    await worker.admin("PUT", `accounts/${name}`, account.signIn());
+    await worker.admin("PUT", `routes/${name}/mail`, { url: world.webhook(`${name}/mail`), secret: SECRET });
+    for (let cycle = 0; cycle < 4; cycle++) {
+      account.revoked = true;
+      expect((await worker.admin("PUT", `accounts/${name}`, account.signIn())).status).toBe(502);
+      account.revoked = false;
+      expect((await worker.admin("PUT", `accounts/${name}`, account.signIn())).status).toBe(200);
+    }
+    await worker.tick();
+    const alerts = world.deliveriesTo(`${name}/mail`).map((delivery) => delivery.event.data.alert);
+    expect(alerts).toEqual([
+      "sign_in_failed",
+      "sign_in_restored",
+      "sign_in_failed",
+      "sign_in_restored",
+      "sign_in_failed",
+      "sign_in_restored",
+    ]);
+    const dropped = (await worker.status()).deliveries.filter((each: any) => each.account === name && each.outcome === "dropped");
+    expect(dropped.map((each: any) => each.detail)).toEqual(Array(2).fill("not sent: 6 alerts already went out in the last day"));
+  });
+
   it("watches another folder when asked, replacing the earlier subscription", async () => {
     const { account } = await subscribe("folder@example.com", "mail");
     const inbox = onlySubscription(account);
@@ -325,7 +395,7 @@ describe("mail", () => {
 });
 
 describe("teams", () => {
-  const chat = "19:chat@thread.v2";
+  const chat = "19:ada_account@unq.gbl.spaces";
   const from = (sender: string) => `https://emea.ng.msg.teams.microsoft.com/v1/users/ME/contacts/${sender}`;
   const message = (id: number, fields: Record<string, unknown> = {}) => ({
     id: String(id),
@@ -340,14 +410,19 @@ describe("teams", () => {
 
   it("forwards messages that arrive after subscribing, and nothing older", async () => {
     const account = world.account("teams@example.com");
-    account.addChatMessage(chat, message(1000), { productThreadType: "Chat", topic: "Project" });
+    account.addChatMessage(chat, message(1000));
     const { subscribed } = await subscribe("teams@example.com", "teams");
-    expect(subscribed).toMatchObject({ kind: "teams", watching: "all chats and channels", routed: true, error: null });
+    expect(subscribed).toMatchObject({
+      kind: "teams",
+      watching: "direct chats, mentions of the account, and its threads",
+      routed: true,
+      error: null,
+    });
     await worker.tick();
     expect(world.deliveriesTo("teams@example.com/teams")).toEqual([]);
 
-    account.addChatMessage(chat, message(1001), { productThreadType: "Chat", topic: "Project" });
-    account.addChatMessage(chat, message(1002, { content: "<p>second</p>" }), { productThreadType: "Chat", topic: "Project" });
+    account.addChatMessage(chat, message(1001));
+    account.addChatMessage(chat, message(1002, { content: "<p>second</p>" }));
     await worker.tick();
     const deliveries = world.deliveriesTo("teams@example.com/teams");
     expect(deliveries.map((delivery) => delivery.event.data.id)).toEqual(["1001", "1002"]);
@@ -356,7 +431,7 @@ describe("teams", () => {
       kind: "teams",
       account: "teams@example.com",
       data: {
-        chat: { name: "Project", id: chat, type: "Chat" },
+        chat: { name: "Ada Lovelace", id: chat, type: "OneToOneChat" },
         id: "1002",
         sender: "Ada Lovelace",
         sender_id: from("8:orgid:ada"),
@@ -383,6 +458,63 @@ describe("teams", () => {
     await worker.tick();
     const forwarded = world.deliveriesTo("self@example.com/teams").map((delivery) => delivery.event.data.id);
     expect(forwarded.sort()).toEqual(["2004", "2005"]);
+  });
+
+  const group = "19:group@thread.v2";
+  const groupChat = { productThreadType: "Chat", topic: "Deploys" };
+  const channel = "19:channel@thread.tacv2";
+  const uatChannel = { productThreadType: "TeamsStandardChannel", topic: "UAT" };
+  const mention = (mri: string, mentionType = "person") => ({
+    mentions: JSON.stringify([{ "@type": "http://schema.skype.com/Mention", itemid: 0, mri, mentionType, displayName: "Someone" }]),
+  });
+  const workflows = { from: from("28:workflows-app"), imdisplayname: "Workflows" };
+
+  it("forwards from group chats and channels only what concerns the account, and logs the rest", async () => {
+    const name = "filter@example.com";
+    const { account } = await subscribe(name, "teams");
+    const me = account.senderId;
+    account.addChatMessage(group, message(4001), groupChat);
+    account.addChatMessage(group, message(4002, { properties: mention(me) }), groupChat);
+    account.addChatMessage(group, message(4003, { properties: mention(group, "chat") }), groupChat);
+    account.addChatMessage(group, message(4004, { ...workflows, properties: mention(me) }), groupChat);
+    account.addChatMessage(chat, message(4005, workflows));
+    account.addChatMessage(channel, message(4010, { from: from(me), rootMessageId: "4010" }), uatChannel);
+    account.addChatMessage(channel, message(4011, { rootMessageId: "4010" }), uatChannel);
+    account.addChatMessage(channel, message(4012, { rootMessageId: "4000" }), uatChannel);
+    account.addChatMessage(channel, message(4013, { rootMessageId: "4013", properties: mention(me) }), uatChannel);
+    const inMentionedThread = { conversationLink: `https://emea.ng.msg.teams.microsoft.com/v1/users/ME/conversations/${channel};messageid=4013` };
+    account.addChatMessage(channel, message(4014, inMentionedThread), uatChannel);
+    await worker.tick();
+
+    const forwarded = world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data.id);
+    expect(forwarded.sort()).toEqual(["4002", "4011", "4013", "4014"]);
+    const status = await worker.status();
+    const skipped = status.skipped.filter((each: any) => each.account === name).map((each: any) => each.detail);
+    expect(skipped.sort()).toEqual([
+      "Ada Lovelace in Deploys: does not mention the account and is not in one of its threads",
+      "Ada Lovelace in Deploys: does not mention the account and is not in one of its threads",
+      "Ada Lovelace in UAT: does not mention the account and is not in one of its threads",
+      "Workflows in Deploys: sent by an app or bot",
+      "Workflows in Workflows: sent by an app or bot",
+    ]);
+    expect(status.deliveries.some((each: any) => each.outcome === "skipped")).toBe(false);
+    expect(status.pending).toBe(0);
+  });
+
+  it("forwards every message when the subscription asks for it", async () => {
+    const name = "unfiltered@example.com";
+    const { account } = await subscribe(name, "teams");
+    const everything = await worker.admin("PUT", `subscriptions/${name}/teams`, { unfiltered: "true" });
+    expect(everything.body).toMatchObject({ watching: "all chats and channels" });
+    account.addChatMessage(group, message(5001), groupChat);
+    account.addChatMessage(group, message(5002, workflows), groupChat);
+    await worker.tick();
+    expect(world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data.id)).toEqual(["5001", "5002"]);
+
+    await subscribe(name, "teams");
+    account.addChatMessage(group, message(5003), groupChat);
+    await worker.tick();
+    expect(world.deliveriesTo(`${name}/teams`)).toHaveLength(2);
   });
 
   it("reports a Teams failure and picks up where it left off", async () => {
