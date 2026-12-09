@@ -198,7 +198,7 @@ export function threadOf(message: Json): string {
 /**
  * Why a message is not worth waking its receiver for, or undefined when it is: a message a
  * person wrote in a direct chat, one that mentions the account, or one in a thread the
- * account wrote in or was mentioned in.
+ * account wrote in.
  */
 export function teamsSkipReason(
   conversation: Json,
@@ -208,7 +208,7 @@ export function teamsSkipReason(
 ): string | undefined {
   if (!senderOf(message).startsWith("8:")) return "sent by an app or bot";
   if (isDirectChat(conversation) || mentionsAccount(message, senderId) || inAccountsThread) return undefined;
-  return "does not mention the account and is not in one of its threads";
+  return "does not mention the account and is not in a thread it wrote in";
 }
 
 /** What an alert event carries. The preview comes first, as it does for mail. */

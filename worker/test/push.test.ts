@@ -414,7 +414,7 @@ describe("teams", () => {
     const { subscribed } = await subscribe("teams@example.com", "teams");
     expect(subscribed).toMatchObject({
       kind: "teams",
-      watching: "direct chats, mentions of the account, and its threads",
+      watching: "direct chats, mentions of the account, and threads it wrote in",
       routed: true,
       error: null,
     });
@@ -482,19 +482,23 @@ describe("teams", () => {
     account.addChatMessage(channel, message(4011, { rootMessageId: "4010" }), uatChannel);
     account.addChatMessage(channel, message(4012, { rootMessageId: "4000" }), uatChannel);
     account.addChatMessage(channel, message(4013, { rootMessageId: "4013", properties: mention(me) }), uatChannel);
-    const inMentionedThread = { conversationLink: `https://emea.ng.msg.teams.microsoft.com/v1/users/ME/conversations/${channel};messageid=4013` };
-    account.addChatMessage(channel, message(4014, inMentionedThread), uatChannel);
+    const inThread = (root: string) => ({
+      conversationLink: `https://emea.ng.msg.teams.microsoft.com/v1/users/ME/conversations/${channel};messageid=${root}`,
+    });
+    account.addChatMessage(channel, message(4014, inThread("4013")), uatChannel);
+    account.addChatMessage(channel, message(4015, inThread("4010")), uatChannel);
     await worker.tick();
 
     const forwarded = world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data);
-    expect(forwarded.map((data) => data.id).sort()).toEqual(["4002", "4011", "4013", "4014"]);
+    expect(forwarded.map((data) => data.id).sort()).toEqual(["4002", "4011", "4013", "4015"]);
     expect(forwarded.find((data) => data.id === "4011").chat).toMatchObject({ name: "UAT", type: "TeamsPrivateChannel" });
     const status = await worker.status();
     const skipped = status.skipped.filter((each: any) => each.account === name).map((each: any) => each.detail);
     expect(skipped.sort()).toEqual([
-      "Ada Lovelace in Deploys: does not mention the account and is not in one of its threads",
-      "Ada Lovelace in Deploys: does not mention the account and is not in one of its threads",
-      "Ada Lovelace in UAT: does not mention the account and is not in one of its threads",
+      "Ada Lovelace in Deploys: does not mention the account and is not in a thread it wrote in",
+      "Ada Lovelace in Deploys: does not mention the account and is not in a thread it wrote in",
+      "Ada Lovelace in UAT: does not mention the account and is not in a thread it wrote in",
+      "Ada Lovelace in UAT: does not mention the account and is not in a thread it wrote in",
       "Workflows in Deploys: sent by an app or bot",
       "Workflows in Workflows: sent by an app or bot",
     ]);

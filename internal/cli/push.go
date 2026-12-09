@@ -239,7 +239,7 @@ func (a *App) pushCommand() *cobra.Command {
 			"sign-in to the Worker, which then creates and renews the subscriptions on its own. " +
 			"Run it again after `m365 login` to hand over a new sign-in.\n\nFrom Teams, only what " +
 			"concerns the account is pushed: messages people write in direct chats, messages that " +
-			"@mention the account itself, and messages in threads it wrote in or was mentioned in. " +
+			"@mention the account itself, and messages in threads it wrote in. " +
 			"The rest is listed by `m365 push status`. Pass --unfiltered to push every message.",
 		Args: cobra.NoArgs,
 		RunE: a.run(func(command *cobra.Command, _ []string) (any, error) {

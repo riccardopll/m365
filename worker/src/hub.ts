@@ -10,7 +10,6 @@ import {
   isWatchedConversation,
   type Kind,
   mailData,
-  mentionsAccount,
   numericId,
   type PushEvent,
   secretsMatch,
@@ -144,7 +143,7 @@ const SCHEMA = `
 type Resource = "graph" | "teams";
 
 const TEAMS_UNFILTERED = "all chats and channels";
-const TEAMS_FILTERED = "direct chats, mentions of the account, and its threads";
+const TEAMS_FILTERED = "direct chats, mentions of the account, and threads it wrote in";
 
 type Json = Record<string, unknown>;
 
@@ -712,11 +711,11 @@ export class Hub extends DurableObject<Env> {
     return this.setting(`teams_unfiltered:${account}`) !== undefined;
   }
 
-  /** Remembers the threads the account wrote in or was mentioned in, so later replies there count. */
+  /** Remembers the threads the account wrote in, so later replies there count. */
   private rememberAccountsThreads(account: string, conversation: Json, messages: Json[], senderId: string): void {
     if (isDirectChat(conversation)) return;
     for (const message of messages) {
-      if (!isFromAccount(message, senderId) && !mentionsAccount(message, senderId)) continue;
+      if (!isFromAccount(message, senderId)) continue;
       this.sql.exec(
         "INSERT OR REPLACE INTO threads (account, conversation, root, at) VALUES (?, ?, ?, ?)",
         account,
