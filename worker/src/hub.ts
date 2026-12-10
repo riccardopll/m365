@@ -143,7 +143,7 @@ const SCHEMA = `
 type Resource = "graph" | "teams";
 
 const TEAMS_UNFILTERED = "all chats and channels";
-const TEAMS_FILTERED = "direct chats, mentions of the account, and threads it wrote in";
+const TEAMS_FILTERED = "direct chats, mentions of the account or of a group, and threads it wrote in";
 
 type Json = Record<string, unknown>;
 

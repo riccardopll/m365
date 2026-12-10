@@ -171,22 +171,34 @@ export function isDirectChat(conversation: Json): boolean {
   return id === SELF_CHAT_ID || id.endsWith("@unq.gbl.spaces") || threadType(conversation) === "OneToOneChat";
 }
 
-/**
- * Whether a message @mentions the account itself. A mention of everyone, a team, a channel
- * or a tag names that group instead of a person, so it does not count.
- */
-export function mentionsAccount(message: Json, senderId: string): boolean {
+function mentionsIn(message: Json): Json[] {
   const listed = object(message.properties).mentions;
   let mentions: unknown = listed;
   if (typeof listed === "string") {
     try {
       mentions = JSON.parse(listed);
     } catch {
-      return false;
+      return [];
     }
   }
+  return Array.isArray(mentions) ? mentions.map(object) : [];
+}
+
+/** Whether a message @mentions the account itself. */
+export function mentionsAccount(message: Json, senderId: string): boolean {
   const own = senderId.toLowerCase();
-  return Array.isArray(mentions) && mentions.some((mention) => String(object(mention).mri).toLowerCase() === own);
+  return mentionsIn(message).some((mention) => String(mention.mri).toLowerCase() === own);
+}
+
+/**
+ * Whether a message @mentions a group instead of a person: everyone in a chat, a channel, a
+ * team, or a tag. The account sees the message, so it is in that chat, channel or team. Who
+ * a tag covers is not known here, so a tag counts as if it covered the account.
+ */
+export function mentionsGroup(message: Json): boolean {
+  return mentionsIn(message).some(
+    (mention) => typeof mention.mentionType === "string" && mention.mentionType.toLowerCase() !== "person",
+  );
 }
 
 /** The message that started the thread a message belongs to; a message outside a thread starts its own. */
@@ -197,8 +209,8 @@ export function threadOf(message: Json): string {
 
 /**
  * Why a message is not worth waking its receiver for, or undefined when it is: a message a
- * person wrote in a direct chat, one that mentions the account, or one in a thread the
- * account wrote in.
+ * person wrote in a direct chat, one that mentions the account or a group, or one in a
+ * thread the account wrote in.
  */
 export function teamsSkipReason(
   conversation: Json,
@@ -207,8 +219,9 @@ export function teamsSkipReason(
   inAccountsThread: boolean,
 ): string | undefined {
   if (!senderOf(message).startsWith("8:")) return "sent by an app or bot";
-  if (isDirectChat(conversation) || mentionsAccount(message, senderId) || inAccountsThread) return undefined;
-  return "does not mention the account and is not in a thread it wrote in";
+  if (isDirectChat(conversation) || inAccountsThread) return undefined;
+  if (mentionsAccount(message, senderId) || mentionsGroup(message)) return undefined;
+  return "does not mention the account or a group and is not in a thread it wrote in";
 }
 
 /** What an alert event carries. The preview comes first, as it does for mail. */

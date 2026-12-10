@@ -414,7 +414,7 @@ describe("teams", () => {
     const { subscribed } = await subscribe("teams@example.com", "teams");
     expect(subscribed).toMatchObject({
       kind: "teams",
-      watching: "direct chats, mentions of the account, and threads it wrote in",
+      watching: "direct chats, mentions of the account or of a group, and threads it wrote in",
       routed: true,
       error: null,
     });
@@ -475,7 +475,9 @@ describe("teams", () => {
     const me = account.senderId;
     account.addChatMessage(group, message(4001), groupChat);
     account.addChatMessage(group, message(4002, { properties: mention(me) }), groupChat);
-    account.addChatMessage(group, message(4003, { properties: mention(group, "chat") }), groupChat);
+    account.addChatMessage(group, message(4003, { properties: mention(group, "everyone") }), groupChat);
+    account.addChatMessage(group, message(4006, { properties: mention("8:orgid:someone-else") }), groupChat);
+    account.addChatMessage(group, message(4007, { ...workflows, properties: mention(group, "everyone") }), groupChat);
     account.addChatMessage(group, message(4004, { ...workflows, properties: mention(me) }), groupChat);
     account.addChatMessage(chat, message(4005, workflows));
     account.addChatMessage(channel, message(4010, { from: from(me), rootMessageId: "4010" }), uatChannel);
@@ -487,18 +489,24 @@ describe("teams", () => {
     });
     account.addChatMessage(channel, message(4014, inThread("4013")), uatChannel);
     account.addChatMessage(channel, message(4015, inThread("4010")), uatChannel);
+    account.addChatMessage(channel, message(4016, { rootMessageId: "4016", properties: mention(channel, "channel") }), uatChannel);
+    account.addChatMessage(channel, message(4017, { rootMessageId: "4016" }), uatChannel);
+    account.addChatMessage(channel, message(4018, { rootMessageId: "4018", properties: mention("19:team@thread.tacv2", "team") }), uatChannel);
+    account.addChatMessage(channel, message(4019, { rootMessageId: "4019", properties: mention("tag-on-call", "tag") }), uatChannel);
     await worker.tick();
 
     const forwarded = world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data);
-    expect(forwarded.map((data) => data.id).sort()).toEqual(["4002", "4011", "4013", "4015"]);
+    expect(forwarded.map((data) => data.id).sort()).toEqual(["4002", "4003", "4011", "4013", "4015", "4016", "4018", "4019"]);
     expect(forwarded.find((data) => data.id === "4011").chat).toMatchObject({ name: "UAT", type: "TeamsPrivateChannel" });
     const status = await worker.status();
     const skipped = status.skipped.filter((each: any) => each.account === name).map((each: any) => each.detail);
     expect(skipped.sort()).toEqual([
-      "Ada Lovelace in Deploys: does not mention the account and is not in a thread it wrote in",
-      "Ada Lovelace in Deploys: does not mention the account and is not in a thread it wrote in",
-      "Ada Lovelace in UAT: does not mention the account and is not in a thread it wrote in",
-      "Ada Lovelace in UAT: does not mention the account and is not in a thread it wrote in",
+      "Ada Lovelace in Deploys: does not mention the account or a group and is not in a thread it wrote in",
+      "Ada Lovelace in Deploys: does not mention the account or a group and is not in a thread it wrote in",
+      "Ada Lovelace in UAT: does not mention the account or a group and is not in a thread it wrote in",
+      "Ada Lovelace in UAT: does not mention the account or a group and is not in a thread it wrote in",
+      "Ada Lovelace in UAT: does not mention the account or a group and is not in a thread it wrote in",
+      "Workflows in Deploys: sent by an app or bot",
       "Workflows in Deploys: sent by an app or bot",
       "Workflows in Workflows: sent by an app or bot",
     ]);
