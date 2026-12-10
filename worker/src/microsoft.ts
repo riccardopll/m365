@@ -19,6 +19,13 @@ export function endpoints(env: Env): Endpoints {
   };
 }
 
+/** The sign-in errors that only the account's owner can clear, by signing in again. */
+const NEEDS_NEW_SIGN_IN = ["invalid_grant", "interaction_required", "login_required", "consent_required"];
+
+export function needsNewSignIn(error: unknown): error is MicrosoftError {
+  return error instanceof MicrosoftError && NEEDS_NEW_SIGN_IN.includes(error.code);
+}
+
 /** A failed call to a Microsoft service, safe to show to the account's owner. */
 export class MicrosoftError extends Error {
   constructor(
@@ -89,7 +96,7 @@ async function renew(urls: Endpoints, signIn: SignIn, scope: string): Promise<To
       ? result.error_codes.filter((each) => Number.isInteger(each)).slice(0, 5).map((each) => `, AADSTS${each}`)
       : [];
     let message = `Microsoft authentication failed (HTTP ${response.status}, ${code}${details.join("")}).`;
-    if (["invalid_grant", "interaction_required", "login_required", "consent_required"].includes(code)) {
+    if (NEEDS_NEW_SIGN_IN.includes(code)) {
       message += " Run `m365 login`, then `m365 push subscribe` again.";
     }
     throw new MicrosoftError(message, response.status, code);

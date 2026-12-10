@@ -144,7 +144,7 @@ func TestPushSubscribeHandsTheSignInToTheWorker(t *testing.T) {
 		"last_ok": "2026-12-04T12:00:00.000Z", "error": nil, "routed": false,
 	}
 	renewalsBefore := s.fake.renewals
-	stdout := s.ok("push", "subscribe", "--kind", "mail,teams", "--folder", "Inbox/Clients")
+	stdout := s.ok("push", "subscribe", "--kind", "mail,teams", "--folder", "Inbox/Clients", "--unfiltered")
 	expect(t, stdout, `ok: true
 subscriptions[2]{account,kind,source,watching,routed,expires,last_ok,error,subscription_id}:
   ada@work.example,mail,graph change notifications,new mail in Inbox/Clients,true,"2026-12-07T10:00:00.000Z","2026-12-04T12:00:00.000Z",null,subscription-1
@@ -163,8 +163,11 @@ subscriptions[2]{account,kind,source,watching,routed,expires,last_ok,error,subsc
 		t.Fatalf("unexpected sign-in handover: %+v", account)
 	}
 	mail := worker.calls[1]
-	if mail.Body["folder_id"] != "folder-clients" || mail.Body["folder"] != "Inbox/Clients" {
+	if mail.Body["folder_id"] != "folder-clients" || mail.Body["folder"] != "Inbox/Clients" || mail.Body["unfiltered"] != nil {
 		t.Fatalf("unexpected mail subscription: %+v", mail)
+	}
+	if teams := worker.calls[2]; teams.Body["unfiltered"] != "true" {
+		t.Fatalf("unexpected Teams subscription: %+v", teams)
 	}
 	if strings.Contains(stdout, "refresh:") {
 		t.Fatal("the sign-in was printed")
@@ -197,6 +200,10 @@ func TestPushStatusRenewRetryAndTest(t *testing.T) {
 			"at": "2026-12-04T12:00:00.000Z", "account": "ada@work.example", "kind": "mail",
 			"event_id": "evt_1", "outcome": "retrying", "detail": "the webhook returned HTTP 500",
 		}},
+		"skipped": []object{{
+			"at": "2026-12-04T12:01:00.000Z", "account": "ada@work.example", "kind": "teams",
+			"event_id": "evt_2", "outcome": "skipped", "detail": "Workflows in Deploys: sent by an app or bot",
+		}},
 	}
 	expect(t, s.ok("push", "status"), `worker: "`+worker.server.URL+`"
 routes[1]{account,kind,url}:
@@ -206,6 +213,8 @@ subscriptions[1]{account,kind,source,watching,routed,expires,last_ok,error,subsc
 pending_deliveries: 1
 recent_deliveries[1]{at,account,kind,outcome,detail,event_id}:
   "2026-12-04T12:00:00.000Z",ada@work.example,mail,retrying,the webhook returned HTTP 500,evt_1
+recent_skipped[1]{at,account,kind,detail,event_id}:
+  "2026-12-04T12:01:00.000Z",ada@work.example,teams,"Workflows in Deploys: sent by an app or bot",evt_2
 `)
 
 	worker.responses["POST /admin/renew"] = object{"subscriptions": []object{failing}}
