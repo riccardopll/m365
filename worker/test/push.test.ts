@@ -557,21 +557,21 @@ describe("skip rules", () => {
 
   it("are added, listed, checked, and removed per account and kind", async () => {
     const name = "rules@example.com";
-    const added = await worker.admin("PUT", rule(name, "mail", " Splunk@Unipol.IT "), {});
-    expect(added.body).toEqual({ account: name, kind: "mail", rule: "splunk@unipol.it", added: true });
-    expect((await worker.admin("PUT", rule(name, "mail", "splunk@unipol.it"), {})).body.added).toBe(false);
+    const added = await worker.admin("PUT", rule(name, "mail", " Splunk@Example.NET "), {});
+    expect(added.body).toEqual({ account: name, kind: "mail", rule: "splunk@example.net", added: true });
+    expect((await worker.admin("PUT", rule(name, "mail", "splunk@example.net"), {})).body.added).toBe(false);
     await worker.admin("PUT", rule(name, "mail", "*@*.example.org"), {});
     await worker.admin("PUT", rule(name, "teams", "Workflows"), {});
-    expect(await rulesOf(name)).toEqual(["mail *@*.example.org", "mail splunk@unipol.it", "teams workflows"]);
+    expect(await rulesOf(name)).toEqual(["mail *@*.example.org", "mail splunk@example.net", "teams workflows"]);
     const listed = await worker.admin("GET", "skip-rules");
     expect(listed.body.skip_rules.filter((each: any) => each.account === name)).toHaveLength(3);
     expect(listed.body.skip_rules[0].created).toMatch(/^\d{4}-\d\d-\d\dT/);
 
     const check = async (kind: string, sender: string) => (await worker.admin("POST", `skip-check/${name}/${kind}`, { sender })).body;
-    expect(await check("mail", "Splunk <SPLUNK@unipol.it>")).toMatchObject({ skipped: true, rule: "splunk@unipol.it" });
+    expect(await check("mail", "Splunk <SPLUNK@example.net>")).toMatchObject({ skipped: true, rule: "splunk@example.net" });
     expect(await check("mail", "news@lists.example.org")).toMatchObject({ skipped: true, rule: "*@*.example.org" });
     expect(await check("mail", "ada@example.com")).toMatchObject({ skipped: false, rule: null });
-    expect(await check("teams", "splunk@unipol.it")).toMatchObject({ skipped: false, rule: null });
+    expect(await check("teams", "splunk@example.net")).toMatchObject({ skipped: false, rule: null });
     expect(await check("teams", "Workflows")).toMatchObject({ skipped: true, rule: "workflows" });
     expect((await worker.admin("POST", `skip-check/${name}/mail`, {})).status).toBe(400);
 
@@ -579,26 +579,26 @@ describe("skip rules", () => {
     expect((await worker.admin("PUT", `skip-rules/${name}/mail`, {})).status).toBe(400);
     expect((await worker.admin("PUT", `skip-rules/${name}/calendar/x.example`, {})).status).toBe(404);
 
-    const removed = await worker.admin("DELETE", rule(name, "mail", "SPLUNK@unipol.it"));
-    expect(removed.body).toEqual({ account: name, kind: "mail", rule: "splunk@unipol.it", removed: true });
-    expect((await worker.admin("DELETE", rule(name, "mail", "splunk@unipol.it"))).body.removed).toBe(false);
+    const removed = await worker.admin("DELETE", rule(name, "mail", "SPLUNK@example.net"));
+    expect(removed.body).toEqual({ account: name, kind: "mail", rule: "splunk@example.net", removed: true });
+    expect((await worker.admin("DELETE", rule(name, "mail", "splunk@example.net"))).body.removed).toBe(false);
     expect(await rulesOf(name)).toEqual(["mail *@*.example.org", "teams workflows"]);
   });
 
   it("skip mail from a matching sender, log the rule that matched, and deliver the rest", async () => {
     const name = "noisy@example.com";
     const { account } = await subscribe(name, "mail");
-    for (const each of ["splunk@unipol.it", "berebel.it", "*@sns.amazonaws.com"]) {
+    for (const each of ["splunk@example.net", "example.org", "*@sns.amazonaws.com"]) {
       await worker.admin("PUT", rule(name, "mail", each), {});
     }
     await worker.admin("PUT", rule("other@example.com", "mail", "ada@example.com"), {});
     await worker.admin("PUT", rule(name, "teams", "ada@example.com"), {});
     const senders: Record<string, string> = {
-      "skip-1": "SPLUNK@unipol.it",
-      "skip-2": "no-reply@mail.berebel.it",
+      "skip-1": "SPLUNK@example.net",
+      "skip-2": "no-reply@mail.example.org",
       "skip-3": "no-reply@sns.amazonaws.com",
       "keep-1": "ada@example.com",
-      "keep-2": "splunk@unipol.it.example",
+      "keep-2": "splunk@example.net.example",
     };
     for (const [id, address] of Object.entries(senders)) {
       account.addMail(id, { from: { emailAddress: { name: "Sender", address } } });
@@ -610,8 +610,8 @@ describe("skip rules", () => {
     const skipped = await skippedOf(name);
     expect(skipped.map((each: any) => `${each.rule} | ${each.detail}`).sort()).toEqual([
       "*@sns.amazonaws.com | Sender <no-reply@sns.amazonaws.com>: Subject skip-3",
-      "berebel.it | Sender <no-reply@mail.berebel.it>: Subject skip-2",
-      "splunk@unipol.it | Sender <SPLUNK@unipol.it>: Subject skip-1",
+      "example.org | Sender <no-reply@mail.example.org>: Subject skip-2",
+      "splunk@example.net | Sender <SPLUNK@example.net>: Subject skip-1",
     ]);
     expect(skipped.every((each: any) => each.kind === "mail" && each.outcome === "skipped")).toBe(true);
     const delivered = (await worker.status()).deliveries.filter((each: any) => each.account === name);
@@ -622,7 +622,7 @@ describe("skip rules", () => {
     const name = "changing@example.com";
     const { account } = await subscribe(name, "mail");
     const arrive = async (id: string) => {
-      account.addMail(id, { from: { emailAddress: { name: "Splunk", address: "splunk@unipol.it" } } });
+      account.addMail(id, { from: { emailAddress: { name: "Splunk", address: "splunk@example.net" } } });
       await worker.notify(onlySubscription(account), { resourceData: { id } });
       await waitFor(`${id} to be handled`, async () => {
         const status = await worker.status();
@@ -631,12 +631,12 @@ describe("skip rules", () => {
       });
     };
     await arrive("mail-1");
-    await worker.admin("PUT", rule(name, "mail", "unipol.it"), {});
+    await worker.admin("PUT", rule(name, "mail", "example.net"), {});
     await arrive("mail-2");
-    await worker.admin("DELETE", rule(name, "mail", "unipol.it"));
+    await worker.admin("DELETE", rule(name, "mail", "example.net"));
     await arrive("mail-3");
     expect(world.deliveriesTo(`${name}/mail`).map((delivery) => delivery.event.data.id)).toEqual(["mail-1", "mail-3"]);
-    expect(await skippedOf(name)).toMatchObject([{ rule: "unipol.it", detail: "Splunk <splunk@unipol.it>: Subject mail-2" }]);
+    expect(await skippedOf(name)).toMatchObject([{ rule: "example.net", detail: "Splunk <splunk@example.net>: Subject mail-2" }]);
   });
 
   it("never skip an alert, even when a rule covers every sender", async () => {
