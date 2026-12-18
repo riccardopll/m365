@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import {
+  addressOf,
   type EventKind,
   eventId,
   isDirectChat,
@@ -13,8 +14,11 @@ import {
   numericId,
   type PushEvent,
   secretsMatch,
+  sendersOf,
   signature,
   signInAlert,
+  skipRule,
+  skipRuleMatches,
   teamsData,
   teamsSkipReason,
   threadOf,
@@ -137,6 +141,13 @@ const SCHEMA = `
     error TEXT NOT NULL,
     PRIMARY KEY (account, resource)
   );
+  CREATE TABLE IF NOT EXISTS skip_rules (
+    account TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    PRIMARY KEY (account, kind, rule)
+  );
 `;
 
 /** The two credentials a sign-in is renewed into; Microsoft can refuse either one. */
@@ -162,6 +173,8 @@ type AccountRow = {
 };
 
 type RouteRow = { account: string; kind: Kind; url: string; secret: string };
+
+type SkipRuleRow = { account: string; kind: Kind; rule: string; created: number };
 
 type SubscriptionRow = {
   account: string;
@@ -226,6 +239,11 @@ function grantedExpiry(subscription: Json, requested: number): number {
   return Number.isNaN(granted) ? requested : granted;
 }
 
+function skippedDetail(kind: EventKind, data: Json): string {
+  if (kind === "mail") return `${String(data.from || "unknown sender")}: ${String(data.subject ?? "")}`;
+  return `${String(data.sender ?? "someone")} in ${String((data.chat as Json | undefined)?.name ?? "a chat")}`;
+}
+
 function randomSecret(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(24));
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -243,6 +261,8 @@ export class Hub extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql.exec(SCHEMA);
+    const logged = this.sql.exec<{ name: string }>("PRAGMA table_info(deliveries)").toArray();
+    if (!logged.some((column) => column.name === "rule")) this.sql.exec("ALTER TABLE deliveries ADD COLUMN rule TEXT");
   }
 
   /** Runs tasks that talk to Microsoft or the webhooks one at a time. */
@@ -761,23 +781,31 @@ export class Hub extends DurableObject<Env> {
     if (due.length > DELIVERIES_PER_RUN) await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
 
-  private log(account: string, kind: EventKind, id: string, outcome: string, detail: string): void {
+  private log(account: string, kind: EventKind, id: string, outcome: string, detail: string, rule?: string): void {
     this.sql.exec(
-      "INSERT INTO deliveries (at, account, kind, event_id, outcome, detail) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO deliveries (at, account, kind, event_id, outcome, detail, rule) VALUES (?, ?, ?, ?, ?, ?, ?)",
       Date.now(),
       account,
       kind,
       id,
       outcome,
       detail,
+      rule ?? null,
     );
+  }
+
+  private matchingSkipRule(account: string, kind: Kind, senders: string[]): string | undefined {
+    const rules = this.sql
+      .exec<{ rule: string }>("SELECT rule FROM skip_rules WHERE account = ? AND kind = ? ORDER BY rule", account, kind)
+      .toArray();
+    return rules.find(({ rule }) => senders.some((sender) => skipRuleMatches(rule, sender)))?.rule;
   }
 
   private async deliver(item: OutboxRow): Promise<void> {
     const id = await eventId(item.account, item.kind, item.item_id);
-    const finish = (outcome: string, detail: string) => {
+    const finish = (outcome: string, detail: string, rule?: string) => {
       this.sql.exec("DELETE FROM outbox WHERE seq = ?", item.seq);
-      this.log(item.account, item.kind, id, outcome, detail);
+      this.log(item.account, item.kind, id, outcome, detail, rule);
     };
     const routeKind = item.kind === "alert" ? (item.item_id.split("/")[0] ?? "") : item.kind;
     const route = isKind(routeKind) ? this.route(item.account, routeKind) : undefined;
@@ -786,6 +814,8 @@ export class Hub extends DurableObject<Env> {
     try {
       const data = item.data ? (JSON.parse(item.data) as Json) : await this.mailItem(item.account, item.item_id);
       if (!data) return finish("dropped", "the message no longer exists");
+      const rule = item.kind === "alert" ? undefined : this.matchingSkipRule(item.account, item.kind, sendersOf(item.kind, data));
+      if (rule) return finish("skipped", skippedDetail(item.kind, data), rule);
       const event: PushEvent = {
         id,
         kind: item.kind,
@@ -876,6 +906,7 @@ export class Hub extends DurableObject<Env> {
       await this.exclusive(() => this.maintainMailSubscriptions(true));
       return json({ subscriptions: this.subscriptionStatuses() });
     }
+    if (action === "GET skip-rules") return json({ skip_rules: this.skipRules() });
     if (action === "POST retry") {
       await this.exclusive(async () => {
         this.sql.exec("UPDATE outbox SET next_attempt = 0");
@@ -900,6 +931,12 @@ export class Hub extends DurableObject<Env> {
         return this.exclusive(() => this.unsubscribe(account, kind));
       case "POST test":
         return this.exclusive(() => this.sendTestEvent(account, kind));
+      case "PUT skip-rules":
+        return this.addSkipRule(account, kind, segments[3] ?? "");
+      case "DELETE skip-rules":
+        return this.removeSkipRule(account, kind, segments[3] ?? "");
+      case "POST skip-check":
+        return this.checkSkipRules(account, kind, text(body, "sender"));
     }
     throw new Refusal("Not found.", 404);
   }
@@ -951,6 +988,51 @@ export class Hub extends DurableObject<Env> {
       secret,
     );
     return json({ ok: true });
+  }
+
+  private validSkipRule(kind: Kind, value: string): string {
+    const rule = skipRule(value);
+    if (!rule) throw new Refusal("The skip rule is empty, too long, or has control characters.");
+    if (kind === "mail" && /\s/.test(rule)) {
+      throw new Refusal("A mail skip rule is an address, a domain, or a pattern with *, without spaces.");
+    }
+    return rule;
+  }
+
+  private addSkipRule(account: string, kind: Kind, value: string): Response {
+    const rule = this.validSkipRule(kind, value);
+    const added = this.sql.exec(
+      "INSERT OR IGNORE INTO skip_rules (account, kind, rule, created) VALUES (?, ?, ?, ?)",
+      account,
+      kind,
+      rule,
+      Date.now(),
+    ).rowsWritten;
+    return json({ account, kind, rule, added: added > 0 });
+  }
+
+  private removeSkipRule(account: string, kind: Kind, value: string): Response {
+    const rule = this.validSkipRule(kind, value);
+    const removed = this.sql.exec(
+      "DELETE FROM skip_rules WHERE account = ? AND kind = ? AND rule = ?",
+      account,
+      kind,
+      rule,
+    ).rowsWritten;
+    return json({ account, kind, rule, removed: removed > 0 });
+  }
+
+  private checkSkipRules(account: string, kind: Kind, sender: string): Response {
+    if (!sender) throw new Refusal("The sender to check is missing.");
+    const rule = this.matchingSkipRule(account, kind, kind === "mail" ? [addressOf(sender)] : [sender]);
+    return json({ account, kind, sender, skipped: rule !== undefined, rule: rule ?? null });
+  }
+
+  private skipRules(): Json[] {
+    return this.sql
+      .exec<SkipRuleRow>("SELECT account, kind, rule, created FROM skip_rules ORDER BY account, kind, rule")
+      .toArray()
+      .map((row) => ({ ...row, created: iso(row.created) }));
   }
 
   private async subscribe(account: string, kind: Kind, body: Json): Promise<Response> {
@@ -1102,14 +1184,28 @@ export class Hub extends DurableObject<Env> {
       .map((entry) => ({ ...entry, at: iso(entry.at) }));
   }
 
+  private recentlySkipped(): Json[] {
+    return this.sql
+      .exec<{ at: number }>(
+        `SELECT at, account, kind, event_id, outcome, detail, rule FROM (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY kind, rule IS NULL ORDER BY seq DESC) AS position
+           FROM deliveries WHERE outcome = 'skipped'
+         ) WHERE position <= ? ORDER BY seq DESC`,
+        SKIPPED_SHOWN,
+      )
+      .toArray()
+      .map((entry) => ({ ...entry, at: iso(entry.at) }));
+  }
+
   private status(): Json {
     return {
       accounts: this.sql.exec("SELECT account, display_name FROM accounts ORDER BY account").toArray(),
       routes: this.sql.exec("SELECT account, kind, url FROM routes ORDER BY account, kind").toArray(),
+      skip_rules: this.skipRules(),
       subscriptions: this.subscriptionStatuses(),
       pending: this.pending(),
       deliveries: this.logged("outcome != 'skipped'", 20),
-      skipped: this.logged("outcome = 'skipped'", SKIPPED_SHOWN),
+      skipped: this.recentlySkipped(),
     };
   }
 }

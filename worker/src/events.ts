@@ -252,3 +252,34 @@ export function signInAlert(
     fix: ["m365 login", resubscribe],
   };
 }
+
+export function skipRule(value: string): string | undefined {
+  const rule = value.trim().toLowerCase();
+  if (!rule || rule.length > 320 || /[\u0000-\u001f\u007f]/.test(rule)) return undefined;
+  return rule;
+}
+
+export function skipRuleMatches(rule: string, sender: string): boolean {
+  const value = sender.trim().toLowerCase();
+  if (!value) return false;
+  if (rule.includes("*")) {
+    const literals = rule.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
+    return new RegExp(`^${literals.join(".*")}$`, "s").test(value);
+  }
+  if (value === rule) return true;
+  if (rule.slice(1).includes("@")) return false;
+  const domain = rule.replace(/^@/, "");
+  const host = value.includes("@") ? value.slice(value.lastIndexOf("@") + 1) : "";
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+export function addressOf(mailbox: unknown): string {
+  const text = typeof mailbox === "string" ? mailbox.trim() : "";
+  return /<([^<>]+)>$/.exec(text)?.[1] ?? text;
+}
+
+export function sendersOf(kind: Kind, data: Json): string[] {
+  if (kind === "mail") return [addressOf(data.from)];
+  const id = typeof data.sender_id === "string" ? (data.sender_id.split("/").pop() ?? "") : "";
+  return [typeof data.sender === "string" ? data.sender : "", id];
+}

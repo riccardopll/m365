@@ -549,6 +549,148 @@ describe("teams", () => {
   });
 });
 
+describe("skip rules", () => {
+  const rulesOf = async (name: string) =>
+    (await worker.status()).skip_rules.filter((each: any) => each.account === name).map((each: any) => `${each.kind} ${each.rule}`);
+  const skippedOf = async (name: string) => (await worker.status()).skipped.filter((each: any) => each.account === name);
+  const rule = (name: string, kind: string, value: string) => `skip-rules/${name}/${kind}/${encodeURIComponent(value)}`;
+
+  it("are added, listed, checked, and removed per account and kind", async () => {
+    const name = "rules@example.com";
+    const added = await worker.admin("PUT", rule(name, "mail", " Splunk@Unipol.IT "), {});
+    expect(added.body).toEqual({ account: name, kind: "mail", rule: "splunk@unipol.it", added: true });
+    expect((await worker.admin("PUT", rule(name, "mail", "splunk@unipol.it"), {})).body.added).toBe(false);
+    await worker.admin("PUT", rule(name, "mail", "*@*.example.org"), {});
+    await worker.admin("PUT", rule(name, "teams", "Workflows"), {});
+    expect(await rulesOf(name)).toEqual(["mail *@*.example.org", "mail splunk@unipol.it", "teams workflows"]);
+    const listed = await worker.admin("GET", "skip-rules");
+    expect(listed.body.skip_rules.filter((each: any) => each.account === name)).toHaveLength(3);
+    expect(listed.body.skip_rules[0].created).toMatch(/^\d{4}-\d\d-\d\dT/);
+
+    const check = async (kind: string, sender: string) => (await worker.admin("POST", `skip-check/${name}/${kind}`, { sender })).body;
+    expect(await check("mail", "Splunk <SPLUNK@unipol.it>")).toMatchObject({ skipped: true, rule: "splunk@unipol.it" });
+    expect(await check("mail", "news@lists.example.org")).toMatchObject({ skipped: true, rule: "*@*.example.org" });
+    expect(await check("mail", "ada@example.com")).toMatchObject({ skipped: false, rule: null });
+    expect(await check("teams", "splunk@unipol.it")).toMatchObject({ skipped: false, rule: null });
+    expect(await check("teams", "Workflows")).toMatchObject({ skipped: true, rule: "workflows" });
+    expect((await worker.admin("POST", `skip-check/${name}/mail`, {})).status).toBe(400);
+
+    expect((await worker.admin("PUT", rule(name, "mail", "John Smith"), {})).status).toBe(400);
+    expect((await worker.admin("PUT", `skip-rules/${name}/mail`, {})).status).toBe(400);
+    expect((await worker.admin("PUT", `skip-rules/${name}/calendar/x.example`, {})).status).toBe(404);
+
+    const removed = await worker.admin("DELETE", rule(name, "mail", "SPLUNK@unipol.it"));
+    expect(removed.body).toEqual({ account: name, kind: "mail", rule: "splunk@unipol.it", removed: true });
+    expect((await worker.admin("DELETE", rule(name, "mail", "splunk@unipol.it"))).body.removed).toBe(false);
+    expect(await rulesOf(name)).toEqual(["mail *@*.example.org", "teams workflows"]);
+  });
+
+  it("skip mail from a matching sender, log the rule that matched, and deliver the rest", async () => {
+    const name = "noisy@example.com";
+    const { account } = await subscribe(name, "mail");
+    for (const each of ["splunk@unipol.it", "berebel.it", "*@sns.amazonaws.com"]) {
+      await worker.admin("PUT", rule(name, "mail", each), {});
+    }
+    await worker.admin("PUT", rule("other@example.com", "mail", "ada@example.com"), {});
+    await worker.admin("PUT", rule(name, "teams", "ada@example.com"), {});
+    const senders: Record<string, string> = {
+      "skip-1": "SPLUNK@unipol.it",
+      "skip-2": "no-reply@mail.berebel.it",
+      "skip-3": "no-reply@sns.amazonaws.com",
+      "keep-1": "ada@example.com",
+      "keep-2": "splunk@unipol.it.example",
+    };
+    for (const [id, address] of Object.entries(senders)) {
+      account.addMail(id, { from: { emailAddress: { name: "Sender", address } } });
+      await worker.notify(onlySubscription(account), { resourceData: { id } });
+    }
+    await waitFor("the kept mail", async () => world.deliveriesTo(`${name}/mail`).length >= 2 && (await worker.status()).pending === 0);
+    expect(world.deliveriesTo(`${name}/mail`).map((delivery) => delivery.event.data.id).sort()).toEqual(["keep-1", "keep-2"]);
+
+    const skipped = await skippedOf(name);
+    expect(skipped.map((each: any) => `${each.rule} | ${each.detail}`).sort()).toEqual([
+      "*@sns.amazonaws.com | Sender <no-reply@sns.amazonaws.com>: Subject skip-3",
+      "berebel.it | Sender <no-reply@mail.berebel.it>: Subject skip-2",
+      "splunk@unipol.it | Sender <SPLUNK@unipol.it>: Subject skip-1",
+    ]);
+    expect(skipped.every((each: any) => each.kind === "mail" && each.outcome === "skipped")).toBe(true);
+    const delivered = (await worker.status()).deliveries.filter((each: any) => each.account === name);
+    expect(delivered.map((each: any) => each.outcome)).toEqual(["delivered", "delivered"]);
+  });
+
+  it("follow a change of rules at once, without resubscribing", async () => {
+    const name = "changing@example.com";
+    const { account } = await subscribe(name, "mail");
+    const arrive = async (id: string) => {
+      account.addMail(id, { from: { emailAddress: { name: "Splunk", address: "splunk@unipol.it" } } });
+      await worker.notify(onlySubscription(account), { resourceData: { id } });
+      await waitFor(`${id} to be handled`, async () => {
+        const status = await worker.status();
+        const logged = [...status.deliveries, ...status.skipped].filter((each: any) => each.account === name);
+        return status.pending === 0 && logged.length === Number(id.slice(-1));
+      });
+    };
+    await arrive("mail-1");
+    await worker.admin("PUT", rule(name, "mail", "unipol.it"), {});
+    await arrive("mail-2");
+    await worker.admin("DELETE", rule(name, "mail", "unipol.it"));
+    await arrive("mail-3");
+    expect(world.deliveriesTo(`${name}/mail`).map((delivery) => delivery.event.data.id)).toEqual(["mail-1", "mail-3"]);
+    expect(await skippedOf(name)).toMatchObject([{ rule: "unipol.it", detail: "Splunk <splunk@unipol.it>: Subject mail-2" }]);
+  });
+
+  it("never skip an alert, even when a rule covers every sender", async () => {
+    const name = "alerted@example.com";
+    const { account } = await subscribe(name, "mail");
+    const webhook = `${name}/mail`;
+    await worker.admin("PUT", rule(name, "mail", "*"), {});
+    await worker.admin("PUT", rule(name, "teams", "*"), {});
+    account.revoked = true;
+    account.rejectedTokens.add(`graph:${name}:${account.renewals}`);
+    account.addMail("message-1");
+    await worker.notify(onlySubscription(account), { resourceData: { id: "message-1" } });
+    const [alert] = await waitFor("the alert", () => world.deliveriesTo(webhook).length > 0 && world.deliveriesTo(webhook));
+    expect(alert!.event).toMatchObject({ kind: "alert", data: { alert: "sign_in_failed" } });
+
+    account.revoked = false;
+    await subscribe(name, "mail");
+    const after = await waitFor("the recovery", async () => {
+      await worker.tick();
+      return (await worker.status()).pending === 0 && world.deliveriesTo(webhook).length === 2 && world.deliveriesTo(webhook);
+    });
+    expect(after.map((delivery) => delivery.event.data.alert)).toEqual(["sign_in_failed", "sign_in_restored"]);
+    expect((await skippedOf(name)).map((each: any) => `${each.kind} ${each.rule}`)).toEqual(["mail *"]);
+  });
+
+  it("skip Teams messages whose sender's name or Teams ID matches", async () => {
+    const name = "teamsrules@example.com";
+    const { account } = await subscribe(name, "teams");
+    await worker.admin("PUT", rule(name, "teams", "grace *"), {});
+    await worker.admin("PUT", rule(name, "teams", "8:orgid:linus"), {});
+    await worker.admin("PUT", rule(name, "mail", "ada lovelace"), {});
+    const chat = "19:direct@unq.gbl.spaces";
+    const message = (id: number, sender: string, mri: string) => ({
+      id: String(id),
+      messagetype: "Text",
+      imdisplayname: sender,
+      from: `https://emea.ng.msg.teams.microsoft.com/v1/users/ME/contacts/${mri}`,
+      content: `message ${id}`,
+      properties: {},
+    });
+    account.addChatMessage(chat, message(6001, "Grace Hopper", "8:orgid:grace"));
+    account.addChatMessage(chat, message(6002, "Ada Lovelace", "8:orgid:ada"));
+    account.addChatMessage(chat, message(6003, "Linus Torvalds", "8:orgid:linus"));
+    await worker.tick();
+    await waitFor("the Teams messages", async () => (await worker.status()).pending === 0);
+    expect(world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data.id)).toEqual(["6002"]);
+    const skipped = await skippedOf(name);
+    expect(skipped.map((each: any) => `${each.kind} | ${each.rule} | ${each.detail}`).sort()).toEqual([
+      "teams | 8:orgid:linus | Linus Torvalds in Linus Torvalds",
+      "teams | grace * | Grace Hopper in Grace Hopper",
+    ]);
+  });
+});
+
 describe("status and test events", () => {
   it("sends a signed test event to a route", async () => {
     await subscribe("probe@example.com", "mail");
