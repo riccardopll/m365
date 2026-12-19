@@ -135,20 +135,9 @@ func Remove(dir, name string) error {
 
 // Lock serializes read-refresh-write of the config directory across m365 processes.
 func Lock(dir string) (unlock func(), err error) {
-	if err := ensureDir(dir); err != nil {
-		return nil, asUserError(err, "Could not open the m365 credential lock.")
-	}
-	file, err := os.OpenFile(
-		filepath.Join(dir, "auth.lock"),
-		os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK,
-		0o600,
-	)
+	file, err := openLock(dir, "auth.lock", "Could not open the m365 credential lock.")
 	if err != nil {
-		return nil, Errorf("Could not open the m365 credential lock.")
-	}
-	if err := secureFile(file); err != nil {
-		file.Close()
-		return nil, asUserError(err, "Could not open the m365 credential lock.")
+		return nil, err
 	}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
@@ -166,4 +155,39 @@ func Lock(dir string) (unlock func(), err error) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+func TryLock(dir, name, busy string) (unlock func(), err error) {
+	failed := fmt.Sprintf("Could not open %s.", filepath.Join(dir, name))
+	file, err := openLock(dir, name, failed)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, Errorf("%s", busy)
+		}
+		return nil, Errorf("%s", failed)
+	}
+	return func() { file.Close() }, nil
+}
+
+func openLock(dir, name, failed string) (*os.File, error) {
+	if err := ensureDir(dir); err != nil {
+		return nil, asUserError(err, "%s", failed)
+	}
+	file, err := os.OpenFile(
+		filepath.Join(dir, name),
+		os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK,
+		0o600,
+	)
+	if err != nil {
+		return nil, Errorf("%s", failed)
+	}
+	if err := secureFile(file); err != nil {
+		file.Close()
+		return nil, asUserError(err, "%s", failed)
+	}
+	return file, nil
 }

@@ -21,7 +21,10 @@ const SelfChatID = "48:notes"
 
 var regionPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
 
-type APIError struct{ Message string }
+type APIError struct {
+	Message string
+	Status  int
+}
 
 func (e *APIError) Error() string { return e.Message }
 
@@ -243,7 +246,7 @@ func (c *Client) request(method, path string, body map[string]any) (map[string]a
 		}
 		return nil, &APIError{Message: fmt.Sprintf(
 			"Teams API returned HTTP %d: %s", response.StatusCode, strings.ToValidUTF8(string(detail), "�"),
-		)}
+		), Status: response.StatusCode}
 	}
 	if len(raw) == 0 {
 		return map[string]any{}, nil

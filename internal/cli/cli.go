@@ -127,7 +127,7 @@ func (a *App) rootCommand() *cobra.Command {
 	root.PersistentFlags().StringVar(&a.account, "account", "",
 		"Signed-in account to use, by address or a unique part of it (needed only when several are signed in)")
 	root.AddCommand(a.accountCommands()...)
-	root.AddCommand(a.mailCommand(), a.teamsCommand(), a.pushCommand())
+	root.AddCommand(a.mailCommand(), a.teamsCommand(), a.pushCommand(), a.watchCommand())
 	return root
 }
 
@@ -145,12 +145,16 @@ func group(use, short string, commands ...*cobra.Command) *cobra.Command {
 }
 
 func (a *App) mailClient(forceRefresh bool) (*mail.Client, auth.GraphCredentials, error) {
-	credentials, err := a.Auth.Graph(a.account, forceRefresh)
+	return a.mailClientFor(a.account, forceRefresh)
+}
+
+func (a *App) mailClientFor(account string, forceRefresh bool) (*mail.Client, auth.GraphCredentials, error) {
+	credentials, err := a.Auth.Graph(account, forceRefresh)
 	if err != nil {
 		return nil, credentials, err
 	}
 	client := mail.NewClient(credentials.AccessToken, func() (string, error) {
-		renewed, err := a.Auth.Graph(a.account, true)
+		renewed, err := a.Auth.Graph(account, true)
 		return renewed.AccessToken, err
 	})
 	if a.GraphURL != "" {
@@ -160,7 +164,11 @@ func (a *App) mailClient(forceRefresh bool) (*mail.Client, auth.GraphCredentials
 }
 
 func (a *App) teamsClient(forceRefresh bool) (*teams.Client, auth.TeamsCredentials, error) {
-	credentials, err := a.Auth.Teams(a.account, forceRefresh)
+	return a.teamsClientFor(a.account, forceRefresh)
+}
+
+func (a *App) teamsClientFor(account string, forceRefresh bool) (*teams.Client, auth.TeamsCredentials, error) {
+	credentials, err := a.Auth.Teams(account, forceRefresh)
 	if err != nil {
 		return nil, credentials, err
 	}

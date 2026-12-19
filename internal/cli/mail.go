@@ -327,8 +327,8 @@ func pageFields(messages []map[string]any, hasMore bool) []toon.Field {
 		records[i] = record(
 			field("id", message["id"]),
 			field("received", message["receivedDateTime"]),
-			field("from", mailbox(message["from"])),
-			field("to", mailboxes(message["toRecipients"])),
+			field("from", mail.Mailbox(message["from"])),
+			field("to", mail.Mailboxes(message["toRecipients"])),
 			field("subject", message["subject"]),
 			field("is_read", message["isRead"]),
 			field("has_attachments", message["hasAttachments"]),
@@ -357,11 +357,11 @@ func messageRecord(message map[string]any, attachments []map[string]any) toon.Ob
 		field("id", message["id"]),
 		field("conversation_id", message["conversationId"]),
 		field("subject", message["subject"]),
-		field("from", mailbox(message["from"])),
-		field("to", mailboxes(message["toRecipients"])),
-		field("cc", mailboxes(message["ccRecipients"])),
-		field("bcc", mailboxes(message["bccRecipients"])),
-		field("reply_to", mailboxes(message["replyTo"])),
+		field("from", mail.Mailbox(message["from"])),
+		field("to", mail.Mailboxes(message["toRecipients"])),
+		field("cc", mail.Mailboxes(message["ccRecipients"])),
+		field("bcc", mail.Mailboxes(message["bccRecipients"])),
+		field("reply_to", mail.Mailboxes(message["replyTo"])),
 		field("sent", message["sentDateTime"]),
 		field("received", message["receivedDateTime"]),
 		field("is_read", message["isRead"]),
@@ -372,27 +372,4 @@ func messageRecord(message map[string]any, attachments []map[string]any) toon.Ob
 		field("body_type", body["contentType"]),
 		field("body", body["content"]),
 	)
-}
-
-func mailbox(recipient any) string {
-	object, _ := recipient.(map[string]any)
-	address, _ := object["emailAddress"].(map[string]any)
-	name, _ := address["name"].(string)
-	email, _ := address["address"].(string)
-	switch {
-	case name != "" && email != "" && name != email:
-		return name + " <" + email + ">"
-	case email != "":
-		return email
-	}
-	return name
-}
-
-func mailboxes(recipients any) string {
-	list, _ := recipients.([]any)
-	formatted := make([]string, len(list))
-	for i, recipient := range list {
-		formatted[i] = mailbox(recipient)
-	}
-	return strings.Join(formatted, "; ")
 }

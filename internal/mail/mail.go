@@ -172,6 +172,16 @@ func (c *Client) ListMessages(folderID string, limit int, unreadOnly bool) ([]ma
 	return c.messagePage("/me/mailFolders/"+url.PathEscape(folderID)+"/messages", params)
 }
 
+func (c *Client) ListReceivedSince(folderID, since string, limit int) ([]map[string]any, error) {
+	messages, _, err := c.messagePage("/me/mailFolders/"+url.PathEscape(folderID)+"/messages", url.Values{
+		"$select":  {"id,receivedDateTime"},
+		"$filter":  {"receivedDateTime ge " + since},
+		"$orderby": {"receivedDateTime asc"},
+		"$top":     {strconv.Itoa(limit)},
+	})
+	return messages, err
+}
+
 func (c *Client) SearchMessages(query string, limit int, folderID string) ([]map[string]any, bool, error) {
 	escaped := strings.ReplaceAll(strings.ReplaceAll(query, `\`, `\\`), `"`, `\"`)
 	params := url.Values{
@@ -499,4 +509,27 @@ func draftID(draft map[string]any) (string, error) {
 		return "", &APIError{Message: "Microsoft Graph created a draft but returned no ID for it."}
 	}
 	return id, nil
+}
+
+func Mailbox(recipient any) string {
+	object, _ := recipient.(map[string]any)
+	address, _ := object["emailAddress"].(map[string]any)
+	name, _ := address["name"].(string)
+	email, _ := address["address"].(string)
+	switch {
+	case name != "" && email != "" && name != email:
+		return name + " <" + email + ">"
+	case email != "":
+		return email
+	}
+	return name
+}
+
+func Mailboxes(recipients any) string {
+	list, _ := recipients.([]any)
+	formatted := make([]string, len(list))
+	for i, recipient := range list {
+		formatted[i] = Mailbox(recipient)
+	}
+	return strings.Join(formatted, "; ")
 }

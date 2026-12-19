@@ -542,7 +542,8 @@ const pushHelp = `Forward each new mail and Teams message to a webhook, as it ar
 A Cloudflare Worker (the worker/ directory of the m365 repository) does the forwarding, so
 it keeps working while this machine is off. The Worker holds the routes and the accounts'
 sign-ins, receives Microsoft Graph change notifications for new mail, checks Teams every
-minute, and renews its own subscriptions and credentials.
+minute, and renews its own subscriptions and credentials. To forward from this machine
+instead, without a Worker, see "m365 watch --help".
 
 Set it up once:
 
@@ -588,14 +589,16 @@ Each request is signed with its route's secret:
 
   X-M365-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`
 
-const skipRulesHelp = `A rule is matched, ignoring case, against the sender's address for mail, and against the
+const skipRuleSyntax = `A rule is matched, ignoring case, against the sender's address for mail, and against the
 sender's name or Teams ID for Teams messages:
 
   alerts@example.com   that address only
   example.com          any address at example.com or one of its subdomains; @example.com works too
   no-reply@*           * stands for any run of characters, so *@*.example.com covers every subdomain
 
-Quote a rule that has a * so the shell leaves it alone.
+Quote a rule that has a * so the shell leaves it alone.`
+
+const skipRulesHelp = skipRuleSyntax + `
 
 The Worker keeps the rules per account and kind and applies them at once, without a redeploy.
 A skipped item is not sent to the webhook; "m365 push status" lists it under recent_skipped
