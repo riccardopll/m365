@@ -73,12 +73,12 @@ type Client struct {
 	accessToken string
 }
 
-func NewClient(accessToken string, renew func() (string, error)) *Client {
+func NewClient(accessToken string, ipv4Only bool, renew func() (string, error)) *Client {
 	return &Client{
 		GraphURL:    "https://graph.microsoft.com/v1.0",
 		accessToken: accessToken,
 		Renew:       renew,
-		HTTP:        web.Client(30 * time.Second),
+		HTTP:        web.Client(30*time.Second, ipv4Only),
 		Sleep:       time.Sleep,
 	}
 }

@@ -153,7 +153,7 @@ func (a *App) mailClientFor(account string, forceRefresh bool) (*mail.Client, au
 	if err != nil {
 		return nil, credentials, err
 	}
-	client := mail.NewClient(credentials.AccessToken, func() (string, error) {
+	client := mail.NewClient(credentials.AccessToken, credentials.IPv4Only, func() (string, error) {
 		renewed, err := a.Auth.Graph(account, true)
 		return renewed.AccessToken, err
 	})
@@ -172,7 +172,8 @@ func (a *App) teamsClientFor(account string, forceRefresh bool) (*teams.Client, 
 	if err != nil {
 		return nil, credentials, err
 	}
-	client, err := teams.NewClient(credentials.SkypeToken, credentials.DisplayName, credentials.Region)
+	client, err := teams.NewClient(credentials.SkypeToken, credentials.DisplayName, credentials.Region,
+		credentials.IPv4Only)
 	if err != nil {
 		return nil, credentials, err
 	}

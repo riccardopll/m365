@@ -13,7 +13,7 @@ import (
 func clientFor(t *testing.T, handler http.HandlerFunc) *Client {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	client := NewClient("token", nil)
+	client := NewClient("token", false, nil)
 	client.GraphURL = server.URL
 	client.Sleep = func(time.Duration) {}
 	return client

@@ -14,7 +14,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	t.Cleanup(elsewhere.Close)
 	service := httptest.NewServer(http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect))
 	t.Cleanup(service.Close)
-	client, err := NewClient("secret-token", "Ada", "emea")
+	client, err := NewClient("secret-token", "Ada", "emea", false)
 	if err != nil {
 		t.Fatal(err)
 	}

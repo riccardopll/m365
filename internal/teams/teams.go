@@ -49,7 +49,7 @@ type Client struct {
 	Sleep       func(time.Duration)
 }
 
-func NewClient(skypeToken, displayName, region string) (*Client, error) {
+func NewClient(skypeToken, displayName, region string, ipv4Only bool) (*Client, error) {
 	host, err := MessageHost(region)
 	if err != nil {
 		return nil, err
@@ -58,7 +58,7 @@ func NewClient(skypeToken, displayName, region string) (*Client, error) {
 		MessageHost: host,
 		SkypeToken:  skypeToken,
 		DisplayName: displayName,
-		HTTP:        web.Client(20 * time.Second),
+		HTTP:        web.Client(20*time.Second, ipv4Only),
 		Sleep:       time.Sleep,
 	}, nil
 }
