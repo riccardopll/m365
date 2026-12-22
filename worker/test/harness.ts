@@ -65,6 +65,7 @@ export class FakeAccount {
   messages = new Map<string, Json>();
   attachments = new Map<string, Json[]>();
   folderQueries: string[] = [];
+  failFolderQueryAt?: number;
   conversations: Json[] = [];
   chatMessages = new Map<string, Json[]>();
   teamsAuthorizations = 0;
@@ -187,7 +188,7 @@ export class FakeWorld {
     const subject = token.startsWith("skype.") ? JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()).sub : token;
     const [kind, name] = String(subject).split(":");
     const account = name === undefined ? undefined : this.accounts.get(name);
-    if (kind !== prefix || !account || account.rejectedTokens.has(token)) return undefined;
+    if (kind !== prefix || !account || account.rejectedTokens.has(String(subject))) return undefined;
     return { account, token };
   }
 
@@ -283,11 +284,18 @@ export class FakeWorld {
       const filter = url.searchParams.get("$filter") ?? "";
       account.folderQueries.push(`${decodeURIComponent(folderId)}: ${filter}`);
       const since = filter.replace("receivedDateTime gt ", "");
-      const value = [...account.messages.values()]
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      if (skip === account.failFolderQueryAt) {
+        account.failFolderQueryAt = undefined;
+        return reply(response, 503, { error: { code: "ServiceUnavailable", message: "Try later." } });
+      }
+      const end = skip + Number(url.searchParams.get("$top") ?? 10);
+      const matching = [...account.messages.values()]
         .filter((message) => message.receivedDateTime > since)
         .sort((left, right) => left.receivedDateTime.localeCompare(right.receivedDateTime))
         .map(({ id, receivedDateTime }) => ({ id, receivedDateTime }));
-      return reply(response, 200, { value });
+      const more = matching.length > end ? { "@odata.nextLink": `${this.microsoftUrl}/v1.0/next` } : {};
+      return reply(response, 200, { value: matching.slice(skip, end), ...more });
     }
 
     const [, messageId, attachments] = graphPath.match(/^\/me\/messages\/([^/]+)(\/attachments)?$/) ?? [];
@@ -308,15 +316,19 @@ export function expectedSignature(secret: string, delivery: Delivery): string {
   return `t=${timestamp},v1=${createHmac("sha256", secret).update(`${timestamp}.${delivery.body}`).digest("hex")}`;
 }
 
-async function freePort(): Promise<number> {
-  const server = await listen(async () => undefined);
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
+async function freePorts(count: number): Promise<number[]> {
+  const servers = await Promise.all(Array.from({ length: count }, () => listen(async () => undefined)));
+  const ports = servers.map((server) => (server.address() as AddressInfo).port);
+  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+  return ports;
 }
 
-export async function waitFor<T>(what: string, check: () => T | undefined | false | Promise<T | undefined | false>): Promise<T> {
-  const deadline = Date.now() + 15_000;
+export async function waitFor<T>(
+  what: string,
+  check: () => T | undefined | false | Promise<T | undefined | false>,
+  timeout = 4_000,
+): Promise<T> {
+  const deadline = Date.now() + timeout;
   for (;;) {
     const found = await check();
     if (found) return found;
@@ -333,7 +345,7 @@ export class LocalWorker {
   private output = "";
 
   async start(world: FakeWorld): Promise<void> {
-    const port = await freePort();
+    const [port, inspectorPort] = await freePorts(2);
     this.url = `http://127.0.0.1:${port}`;
     const variables = {
       ADMIN_TOKEN,
@@ -346,7 +358,7 @@ export class LocalWorker {
       "npx",
       [
         "wrangler", "dev", "--local", "--test-scheduled", "--ip", "127.0.0.1",
-        "--port", String(port), "--inspector-port", String(await freePort()),
+        "--port", String(port), "--inspector-port", String(inspectorPort),
         "--persist-to", this.state, "--show-interactive-dev-session=false",
         ...Object.entries(variables).flatMap(([key, value]) => ["--var", `${key}:${value}`]),
       ],
@@ -367,7 +379,7 @@ export class LocalWorker {
         } catch {
           return false;
         }
-      });
+      }, 50_000);
     } catch (error) {
       throw new Error(`${error}\n${this.output}`);
     }

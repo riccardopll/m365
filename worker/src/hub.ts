@@ -4,6 +4,7 @@ import {
   addressOf,
   type EventKind,
   eventId,
+  hex,
   isDirectChat,
   isFromAccount,
   isKind,
@@ -50,11 +51,13 @@ const DELIVERY_RETRIES = [1, 5, 15, 60, 180, 360, 720].map((minutes) => minutes 
 // leaves work behind is followed by another.
 const DELIVERIES_PER_RUN = 8;
 const CONVERSATIONS_PER_POLL = 8;
-const CATCH_UP_LIMIT = 50;
+const CATCH_UP_PAGE = 50;
+const CATCH_UP_PAGES = 10;
 const DELIVERIES_KEPT = 400;
 const REFUSAL_EXCERPT = 300;
 const SEEN_KEPT = 14 * 24 * HOUR;
 const THREADS_KEPT = 90 * 24 * HOUR;
+const PRUNE_INTERVAL = HOUR;
 const SKIPPED_SHOWN = 20;
 /** A sign-in that keeps failing and recovering must not wake a receiver over and over. */
 const ALERTS_PER_DAY = 6;
@@ -245,8 +248,7 @@ function skippedDetail(kind: EventKind, data: Json): string {
 }
 
 function randomSecret(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return hex(crypto.getRandomValues(new Uint8Array(24)));
 }
 
 /**
@@ -257,6 +259,7 @@ export class Hub extends DurableObject<Env> {
   private readonly sql = this.ctx.storage.sql;
   private readonly urls = endpoints(this.env);
   private queue: Promise<unknown> = Promise.resolve();
+  private pruneDue = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -479,9 +482,10 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  private async teamsAccess(account: string): Promise<TeamsAccess> {
+  private async teamsAccess(account: string, forceRenewal = false): Promise<TeamsAccess> {
     const row = this.account(account);
-    if (row.skype_token && row.sender_id && row.message_host && row.skype_expires - Date.now() > TOKEN_MARGIN) {
+    const usable = row.skype_expires - Date.now() > TOKEN_MARGIN;
+    if (!forceRenewal && usable && row.skype_token && row.sender_id && row.message_host) {
       return {
         skypeToken: row.skype_token,
         expiresAt: row.skype_expires,
@@ -511,14 +515,14 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
+  /** Calls Teams for an account, renewing its token once if Teams rejects it. */
   private async teams(account: string, path: string): Promise<Json> {
+    const access = await this.teamsAccess(account);
     try {
-      return await teamsMessaging(await this.teamsAccess(account), path);
+      return await teamsMessaging(access, path);
     } catch (error) {
-      if (error instanceof MicrosoftError && error.status === 401) {
-        this.sql.exec("UPDATE accounts SET skype_token = NULL WHERE account = ?", account);
-      }
-      throw error;
+      if (!(error instanceof MicrosoftError) || error.status !== 401) throw error;
+      return teamsMessaging(await this.teamsAccess(account, true), path);
     }
   }
 
@@ -595,23 +599,35 @@ export class Hub extends DurableObject<Env> {
   private async catchUp(subscription: SubscriptionRow): Promise<void> {
     const since = this.subscription(subscription.account, "mail")?.cursor;
     if (!since) return;
-    const page = await this.graph(
-      subscription.account,
-      `/me/mailFolders/${encodeURIComponent(subscription.folder_id ?? "")}/messages`,
-      {
-        query: {
-          $select: "id,receivedDateTime",
-          $filter: `receivedDateTime gt ${since}`,
-          $orderby: "receivedDateTime asc",
-          $top: String(CATCH_UP_LIMIT),
+    this.setNeedsCatchUp(subscription.account, true);
+    let last: unknown;
+    let complete = false;
+    for (let page = 0; page < CATCH_UP_PAGES && !complete; page++) {
+      const listing = await this.graph(
+        subscription.account,
+        `/me/mailFolders/${encodeURIComponent(subscription.folder_id ?? "")}/messages`,
+        {
+          query: {
+            $select: "id,receivedDateTime",
+            $filter: `receivedDateTime gt ${since}`,
+            $orderby: "receivedDateTime asc",
+            $top: String(CATCH_UP_PAGE),
+            $skip: String(page * CATCH_UP_PAGE),
+          },
         },
-      },
-    );
-    for (const message of objects(page.value)) {
-      if (typeof message.id === "string") this.enqueue(subscription.account, "mail", message.id, null);
-      this.advanceMailCursor(subscription.account, message.receivedDateTime);
+      );
+      for (const message of objects(listing.value)) {
+        if (typeof message.id === "string") this.enqueue(subscription.account, "mail", message.id, null);
+        last = message.receivedDateTime;
+      }
+      complete = !listing["@odata.nextLink"];
     }
-    this.sql.exec("UPDATE subscriptions SET needs_catch_up = 0 WHERE account = ? AND kind = 'mail'", subscription.account);
+    this.advanceMailCursor(subscription.account, last);
+    if (complete) this.setNeedsCatchUp(subscription.account, false);
+  }
+
+  private setNeedsCatchUp(account: string, needed: boolean): void {
+    this.sql.exec("UPDATE subscriptions SET needs_catch_up = ? WHERE account = ? AND kind = 'mail'", Number(needed), account);
   }
 
   private advanceMailCursor(account: string, received: unknown): void {
@@ -654,10 +670,10 @@ export class Hub extends DurableObject<Env> {
         if (!subscription.graph_id) {
           await this.createMailSubscription(subscription);
           await this.catchUp(subscription);
-        } else if (renewAll || renewalDue) {
-          await this.renewMailSubscription(subscription);
+        } else {
+          if (renewAll || renewalDue) await this.renewMailSubscription(subscription);
+          if (subscription.needs_catch_up) await this.catchUp(subscription);
         }
-        if (subscription.needs_catch_up) await this.catchUp(subscription);
         this.recordOutcome(subscription);
       } catch (error) {
         this.recordOutcome(subscription, error);
@@ -716,8 +732,8 @@ export class Hub extends DurableObject<Env> {
         const skipped =
           filtered && teamsSkipReason(conversation, message, access.senderId, this.isAccountsThread(account, id, message));
         if (skipped) {
-          const where = `${String(data.sender ?? "someone")} in ${String((data.chat as Json).name)}`;
-          this.log(account, "teams", await eventId(account, "teams", itemId), "skipped", `${where}: ${skipped}`);
+          const detail = `${skippedDetail("teams", data)}: ${skipped}`;
+          this.log(account, "teams", await eventId(account, "teams", itemId), "skipped", detail);
           continue;
         }
         this.enqueue(account, "teams", itemId, data);
@@ -859,7 +875,7 @@ export class Hub extends DurableObject<Env> {
     const attachments = message.hasAttachments
       ? await this.graph(account, `${path}/attachments`, { query: { $select: "id,name,contentType,size,isInline" } })
       : {};
-    this.advanceMailCursor(account, message.receivedDateTime);
+    if (!this.subscription(account, "mail")?.needs_catch_up) this.advanceMailCursor(account, message.receivedDateTime);
     return mailData(message, objects(attachments.value));
   }
 
@@ -888,8 +904,11 @@ export class Hub extends DurableObject<Env> {
   }
 
   private prune(): void {
-    this.sql.exec("DELETE FROM seen WHERE at < ?", Date.now() - SEEN_KEPT);
-    this.sql.exec("DELETE FROM threads WHERE at < ?", Date.now() - THREADS_KEPT);
+    const now = Date.now();
+    if (now < this.pruneDue) return;
+    this.pruneDue = now + PRUNE_INTERVAL;
+    this.sql.exec("DELETE FROM seen WHERE at < ?", now - SEEN_KEPT);
+    this.sql.exec("DELETE FROM threads WHERE at < ?", now - THREADS_KEPT);
     this.sql.exec(
       "DELETE FROM deliveries WHERE seq <= (SELECT MAX(seq) FROM deliveries) - ?",
       DELIVERIES_KEPT,

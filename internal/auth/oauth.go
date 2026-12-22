@@ -3,6 +3,7 @@ package auth
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -30,12 +31,12 @@ func (e *OAuthError) Error() string {
 		message += ", " + strings.Join(details, ", ")
 	}
 	message += ")."
-	switch e.Code {
-	case "invalid_grant", "interaction_required", "login_required", "consent_required":
+	switch {
+	case e.NeedsNewSignIn():
 		message += " Run `m365 login` to sign in again."
-	case "authorization_declined", "access_denied":
+	case e.Code == "authorization_declined" || e.Code == "access_denied":
 		message += " Sign-in was declined or blocked by your organization's policy."
-	case "expired_token":
+	case e.Code == "expired_token":
 		message += " The sign-in code expired. Run `m365 login` again."
 	default:
 		if e.Status >= 500 || e.Status == http.StatusTooManyRequests {
@@ -43,6 +44,19 @@ func (e *OAuthError) Error() string {
 		}
 	}
 	return message
+}
+
+func (e *OAuthError) NeedsNewSignIn() bool {
+	switch e.Code {
+	case "invalid_grant", "interaction_required", "login_required", "consent_required":
+		return true
+	}
+	return false
+}
+
+func NeedsNewSignIn(err error) bool {
+	var oauthErr *OAuthError
+	return errors.As(err, &oauthErr) && oauthErr.NeedsNewSignIn()
 }
 
 var (

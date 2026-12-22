@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/riccardopll/m365/internal/config"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 const (
@@ -61,8 +62,6 @@ type sessionFileContent struct {
 type GraphCredentials struct {
 	AccessToken string
 	ExpiresAt   time.Time
-	DisplayName string
-	Username    string
 	Scopes      []string
 }
 
@@ -70,7 +69,6 @@ type TeamsCredentials struct {
 	SkypeToken  string
 	ExpiresAt   time.Time
 	DisplayName string
-	Username    string
 	Region      string
 	SkypeID     string
 }
@@ -100,15 +98,10 @@ type Manager struct {
 
 func NewManager() *Manager {
 	return &Manager{
-		Dir:      config.Dir(),
-		LoginURL: "https://login.microsoftonline.com",
-		AuthzURL: "https://authsvc.teams.microsoft.com/v1.0/authz",
-		HTTP: &http.Client{
-			Timeout: 20 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		Dir:         config.Dir(),
+		LoginURL:    "https://login.microsoftonline.com",
+		AuthzURL:    "https://authsvc.teams.microsoft.com/v1.0/authz",
+		HTTP:        web.Client(20 * time.Second),
 		Stderr:      os.Stderr,
 		OpenBrowser: openBrowser,
 		Sleep:       time.Sleep,
@@ -261,8 +254,6 @@ func graphCredentials(session Session) (GraphCredentials, error) {
 	return GraphCredentials{
 		AccessToken: session.GraphToken,
 		ExpiresAt:   unixTime(session.GraphExpiresAt),
-		DisplayName: session.DisplayName,
-		Username:    session.Username,
 		Scopes:      scopes,
 	}, nil
 }
@@ -293,7 +284,6 @@ func teamsCredentials(session Session) (TeamsCredentials, error) {
 		SkypeToken:  session.SkypeToken,
 		ExpiresAt:   unixTime(expiresAt),
 		DisplayName: session.DisplayName,
-		Username:    session.Username,
 		Region:      region,
 		SkypeID:     skypeID,
 	}, nil

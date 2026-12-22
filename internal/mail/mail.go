@@ -13,9 +13,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/riccardopll/m365/internal/config"
+	"github.com/riccardopll/m365/internal/parallel"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 const (
@@ -24,6 +27,8 @@ const (
 		"sentDateTime,receivedDateTime,isRead,isDraft,importance,hasAttachments,webLink,body"
 	folderFields = "id,displayName,childFolderCount,totalItemCount,unreadItemCount"
 	maxPages     = 50
+
+	maxConcurrentRequests = 4
 )
 
 var wellKnownFolders = map[string]string{
@@ -58,26 +63,23 @@ type Folder struct {
 }
 
 type Client struct {
-	GraphURL    string
-	AccessToken string
+	GraphURL string
 	// Renew returns a fresh access token after Graph rejects the current one.
 	Renew func() (string, error)
 	HTTP  *http.Client
 	Sleep func(time.Duration)
+
+	tokenLock   sync.Mutex
+	accessToken string
 }
 
 func NewClient(accessToken string, renew func() (string, error)) *Client {
 	return &Client{
 		GraphURL:    "https://graph.microsoft.com/v1.0",
-		AccessToken: accessToken,
+		accessToken: accessToken,
 		Renew:       renew,
-		HTTP: &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		Sleep: time.Sleep,
+		HTTP:        web.Client(30 * time.Second),
+		Sleep:       time.Sleep,
 	}
 }
 
@@ -90,34 +92,38 @@ func (c *Client) GetFolder(folderID string) (map[string]any, error) {
 func (c *Client) ListFolders() ([]Folder, error) {
 	type collection struct{ path, parent string }
 	var folders []Folder
-	pending := []collection{{"/me/mailFolders", ""}}
-	for len(pending) > 0 {
-		current := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		items, err := c.collect(current.path, url.Values{"$select": {folderFields}, "$top": {"100"}})
+	level := []collection{{"/me/mailFolders", ""}}
+	for len(level) > 0 {
+		listings, err := parallel.Map(maxConcurrentRequests, level, func(current collection) ([]map[string]any, error) {
+			return c.collect(current.path, url.Values{"$select": {folderFields}, "$top": {"100"}})
+		})
 		if err != nil {
 			return nil, err
 		}
-		for _, item := range items {
-			id, _ := item["id"].(string)
-			name, _ := item["displayName"].(string)
-			if id == "" || name == "" {
-				continue
-			}
-			path := name
-			if current.parent != "" {
-				path = current.parent + "/" + name
-			}
-			folders = append(folders, Folder{
-				Path: path, Name: name, ID: id,
-				Total: item["totalItemCount"], Unread: item["unreadItemCount"],
-			})
-			if children, _ := item["childFolderCount"].(float64); children > 0 {
-				pending = append(pending, collection{
-					"/me/mailFolders/" + url.PathEscape(id) + "/childFolders", path,
+		var next []collection
+		for i, items := range listings {
+			for _, item := range items {
+				id, _ := item["id"].(string)
+				name, _ := item["displayName"].(string)
+				if id == "" || name == "" {
+					continue
+				}
+				path := name
+				if parent := level[i].parent; parent != "" {
+					path = parent + "/" + name
+				}
+				folders = append(folders, Folder{
+					Path: path, Name: name, ID: id,
+					Total: item["totalItemCount"], Unread: item["unreadItemCount"],
 				})
+				if children, _ := item["childFolderCount"].(float64); children > 0 {
+					next = append(next, collection{
+						"/me/mailFolders/" + url.PathEscape(id) + "/childFolders", path,
+					})
+				}
 			}
 		}
+		level = next
 	}
 	sort.Slice(folders, func(i, j int) bool {
 		return strings.ToLower(folders[i].Path) < strings.ToLower(folders[j].Path)
@@ -170,6 +176,16 @@ func (c *Client) ListMessages(folderID string, limit int, unreadOnly bool) ([]ma
 		params.Set("$filter", "receivedDateTime ge 1900-01-01T00:00:00Z and isRead eq false")
 	}
 	return c.messagePage("/me/mailFolders/"+url.PathEscape(folderID)+"/messages", params)
+}
+
+func (c *Client) ListReceivedSince(folderID, since string, limit int) ([]map[string]any, error) {
+	messages, _, err := c.messagePage("/me/mailFolders/"+url.PathEscape(folderID)+"/messages", url.Values{
+		"$select":  {"id,receivedDateTime"},
+		"$filter":  {"receivedDateTime ge " + since},
+		"$orderby": {"receivedDateTime asc"},
+		"$top":     {strconv.Itoa(limit)},
+	})
+	return messages, err
 }
 
 func (c *Client) SearchMessages(query string, limit int, folderID string) ([]map[string]any, bool, error) {
@@ -353,6 +369,7 @@ func (c *Client) send(method, target string, body map[string]any, textBody bool)
 	if textBody {
 		preferences += `, outlook.body-content-type="text"`
 	}
+	token := c.currentToken()
 	renewed := false
 	transientRetries := 0
 	for {
@@ -360,7 +377,7 @@ func (c *Client) send(method, target string, body map[string]any, textBody bool)
 		if err != nil {
 			return nil, &APIError{Message: "Could not build the request for Microsoft Graph."}
 		}
-		request.Header.Set("Authorization", "Bearer "+c.AccessToken)
+		request.Header.Set("Authorization", "Bearer "+token)
 		request.Header.Set("Accept", "application/json")
 		request.Header.Set("Prefer", preferences)
 		if body != nil {
@@ -386,11 +403,9 @@ func (c *Client) send(method, target string, body map[string]any, textBody bool)
 			return payload, nil
 		}
 		if response.StatusCode == http.StatusUnauthorized && c.Renew != nil && !renewed {
-			token, err := c.Renew()
-			if err != nil {
+			if token, err = c.renewToken(token); err != nil {
 				return nil, err
 			}
-			c.AccessToken = token
 			renewed = true
 			continue
 		}
@@ -402,6 +417,26 @@ func (c *Client) send(method, target string, body map[string]any, textBody bool)
 		}
 		return nil, apiError(response.StatusCode, raw)
 	}
+}
+
+func (c *Client) currentToken() string {
+	c.tokenLock.Lock()
+	defer c.tokenLock.Unlock()
+	return c.accessToken
+}
+
+func (c *Client) renewToken(rejected string) (string, error) {
+	c.tokenLock.Lock()
+	defer c.tokenLock.Unlock()
+	if c.accessToken != rejected {
+		return c.accessToken, nil
+	}
+	token, err := c.Renew()
+	if err != nil {
+		return "", err
+	}
+	c.accessToken = token
+	return token, nil
 }
 
 func isTransient(status int) bool {
@@ -499,4 +534,27 @@ func draftID(draft map[string]any) (string, error) {
 		return "", &APIError{Message: "Microsoft Graph created a draft but returned no ID for it."}
 	}
 	return id, nil
+}
+
+func Mailbox(recipient any) string {
+	object, _ := recipient.(map[string]any)
+	address, _ := object["emailAddress"].(map[string]any)
+	name, _ := address["name"].(string)
+	email, _ := address["address"].(string)
+	switch {
+	case name != "" && email != "" && name != email:
+		return name + " <" + email + ">"
+	case email != "":
+		return email
+	}
+	return name
+}
+
+func Mailboxes(recipients any) string {
+	list, _ := recipients.([]any)
+	formatted := make([]string, len(list))
+	for i, recipient := range list {
+		formatted[i] = Mailbox(recipient)
+	}
+	return strings.Join(formatted, "; ")
 }

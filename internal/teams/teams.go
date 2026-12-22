@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/riccardopll/m365/internal/config"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 // SelfChatID is the chat where an account keeps notes to itself.
@@ -21,7 +22,10 @@ const SelfChatID = "48:notes"
 
 var regionPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
 
-type APIError struct{ Message string }
+type APIError struct {
+	Message string
+	Status  int
+}
 
 func (e *APIError) Error() string { return e.Message }
 
@@ -54,7 +58,7 @@ func NewClient(skypeToken, displayName, region string) (*Client, error) {
 		MessageHost: host,
 		SkypeToken:  skypeToken,
 		DisplayName: displayName,
-		HTTP:        &http.Client{Timeout: 20 * time.Second},
+		HTTP:        web.Client(20 * time.Second),
 		Sleep:       time.Sleep,
 	}, nil
 }
@@ -243,7 +247,7 @@ func (c *Client) request(method, path string, body map[string]any) (map[string]a
 		}
 		return nil, &APIError{Message: fmt.Sprintf(
 			"Teams API returned HTTP %d: %s", response.StatusCode, strings.ToValidUTF8(string(detail), "�"),
-		)}
+		), Status: response.StatusCode}
 	}
 	if len(raw) == 0 {
 		return map[string]any{}, nil

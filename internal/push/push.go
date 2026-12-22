@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/riccardopll/m365/internal/config"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 const connectionFile = "push.json"
@@ -27,8 +28,7 @@ func NormalizeURL(raw string) (string, error) {
 	if err != nil || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", config.Errorf("%q is not a Worker URL.", raw)
 	}
-	local := parsed.Hostname() == "localhost" || parsed.Hostname() == "127.0.0.1"
-	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && local) {
+	if !web.IsSecureOrLocal(parsed) {
 		return "", config.Errorf("The Worker URL must start with https://.")
 	}
 	return parsed.String(), nil
@@ -64,13 +64,8 @@ type Client struct {
 func NewClient(connection Connection) *Client {
 	return &Client{
 		Connection: connection,
-		HTTP: &http.Client{
-			// Creating a subscription waits for Microsoft Graph to validate the Worker.
-			Timeout: 90 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		// Creating a subscription waits for Microsoft Graph to validate the Worker.
+		HTTP: web.Client(90 * time.Second),
 	}
 }
 

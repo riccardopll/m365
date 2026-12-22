@@ -257,6 +257,47 @@ describe("mail", () => {
     expect(world.deliveriesTo("lost@example.com/mail")).toHaveLength(2);
   });
 
+  describe("a backlog longer than one page", () => {
+    const missed = Array.from({ length: 60 }, (_, index) => `missed-${String(index).padStart(2, "0")}`);
+
+    async function loseWithBacklog(name: string) {
+      const { account } = await subscribe(name, "mail");
+      const lost = onlySubscription(account);
+      for (const id of missed) account.addMail(id, { receivedDateTime: "2099-01-01T00:00:01Z" });
+      account.subscriptions.clear();
+      return { account, lost };
+    }
+
+    async function delivered(name: string, count: number) {
+      await waitFor("the backlog", async () => {
+        const { pending } = (await worker.admin("POST", "retry", {})).body;
+        return pending === 0 && world.deliveriesTo(`${name}/mail`).length >= count;
+      });
+      return world.deliveriesTo(`${name}/mail`).map((delivery) => delivery.event.data.id).sort();
+    }
+
+    it("is forwarded whole, asking Graph once per page", async () => {
+      const name = "backlog@example.com";
+      const { account, lost } = await loseWithBacklog(name);
+      await worker.notify(lost, { lifecycleEvent: "subscriptionRemoved" }, lost.lifecycleNotificationUrl);
+      expect(await delivered(name, 60)).toEqual(missed);
+      expect(account.folderQueries).toHaveLength(2);
+    });
+
+    it("is completed after a failed page, even when newer mail was forwarded first", async () => {
+      const name = "backlog-failure@example.com";
+      const { account } = await loseWithBacklog(name);
+      account.failFolderQueryAt = 50;
+      await worker.admin("POST", "renew", {});
+      expect((await subscriptionStatus(name, "mail")).error).toContain("HTTP 503");
+      account.addMail("newest", { receivedDateTime: "2099-01-01T00:00:09Z" });
+      await worker.notify(onlySubscription(account), { resourceData: { id: "newest" } });
+      expect(await delivered(name, 51)).toHaveLength(51);
+      await worker.admin("POST", "renew", {});
+      expect(await delivered(name, 61)).toEqual([...missed, "newest"]);
+    });
+  });
+
   it("acts on Graph's lifecycle notifications", async () => {
     const { account } = await subscribe("lifecycle@example.com", "mail");
     const subscription = onlySubscription(account);
@@ -530,6 +571,17 @@ describe("teams", () => {
     expect(world.deliveriesTo(`${name}/teams`)).toHaveLength(2);
   });
 
+  it("renews its Teams token when Teams rejects it, without missing a check", async () => {
+    const name = "teams-expired@example.com";
+    const { account } = await subscribe(name, "teams");
+    account.rejectedTokens.add(`skype:${name}:${account.teamsAuthorizations}`);
+    account.addChatMessage(chat, message(3501));
+    await worker.tick();
+    expect(world.deliveriesTo(`${name}/teams`).map((delivery) => delivery.event.data.id)).toEqual(["3501"]);
+    expect(account.teamsAuthorizations).toBe(2);
+    expect((await subscriptionStatus(name, "teams")).error).toBeNull();
+  });
+
   it("reports a Teams failure and picks up where it left off", async () => {
     const { account } = await subscribe("outage@example.com", "teams");
     account.teamsDown = true;
@@ -545,7 +597,7 @@ describe("teams", () => {
     expect(subscribed.error).toBeNull();
     await worker.tick();
     expect(world.deliveriesTo("outage@example.com/teams").map((delivery) => delivery.event.data.id)).toEqual(["3001"]);
-    expect(account.teamsAuthorizations).toBe(2);
+    expect(account.teamsAuthorizations).toBe(3);
   });
 });
 
