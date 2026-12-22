@@ -17,7 +17,7 @@ func TestLoginGivesMailAndTeamsFromOneSignIn(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	expect(t, stdout, "ok: true\naccount: Ada Work\nusername: Ada@work.example\nmail: true\nteams: true\n")
+	expect(t, stdout, "ok: true\naccount: Ada Work\nusername: Ada@work.example\nipv4_only: false\nmail: true\nteams: true\n")
 	expect(t, stderr, "Open https://microsoft.com/devicelogin and enter code: ABCD1234\n"+
 		"Sign in to the account you want m365 to use.\n")
 
@@ -60,9 +60,9 @@ func TestSeveralAccountsAreSelectedWithAccountFlag(t *testing.T) {
 	s.login(university)
 	s.fake.addMail("message-1", nil)
 
-	expect(t, s.ok("accounts"), `[2]{account,name,tenant}:
-  ada@university.example,Ada Student,bbbbbbbb-0000-0000-0000-000000000002
-  Ada@work.example,Ada Work,aaaaaaaa-0000-0000-0000-000000000001
+	expect(t, s.ok("accounts"), `[2]{account,name,tenant,ipv4_only}:
+  ada@university.example,Ada Student,bbbbbbbb-0000-0000-0000-000000000002,false
+  Ada@work.example,Ada Work,aaaaaaaa-0000-0000-0000-000000000001,false
 `)
 
 	code, _, stderr := s.run("mail", "messages")
@@ -89,8 +89,8 @@ func TestSeveralAccountsAreSelectedWithAccountFlag(t *testing.T) {
 	}
 
 	expect(t, s.ok("logout", "--account", "work"), "ok: true\nlogin_removed: true\naccount: Ada@work.example\n")
-	expect(t, s.ok("accounts"), "[1]{account,name,tenant}:\n"+
-		"  ada@university.example,Ada Student,bbbbbbbb-0000-0000-0000-000000000002\n")
+	expect(t, s.ok("accounts"), "[1]{account,name,tenant,ipv4_only}:\n"+
+		"  ada@university.example,Ada Student,bbbbbbbb-0000-0000-0000-000000000002,false\n")
 	s.ok("logout")
 	expect(t, s.ok("logout"), "ok: true\nlogin_removed: false\naccount: null\n")
 	code, _, stderr = s.run("mail", "folders")

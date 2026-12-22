@@ -65,7 +65,7 @@ func NewClient(connection Connection) *Client {
 	return &Client{
 		Connection: connection,
 		// Creating a subscription waits for Microsoft Graph to validate the Worker.
-		HTTP: web.Client(90 * time.Second),
+		HTTP: web.Client(90*time.Second, false),
 	}
 }
 

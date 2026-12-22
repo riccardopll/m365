@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/riccardopll/m365/internal/config"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 type OAuthError struct {
@@ -70,7 +71,9 @@ var (
 // post sends a form (or, with a bearer token, an empty Teams authorization request) and
 // returns the JSON object in the response. Server responses are never echoed in errors,
 // because they can contain credentials.
-func (m *Manager) post(endpoint string, form url.Values, bearer string) (map[string]any, error) {
+func (m *Manager) post(
+	endpoint string, form url.Values, bearer string, ipv4Only bool,
+) (map[string]any, error) {
 	body := ""
 	if form != nil {
 		body = form.Encode()
@@ -87,7 +90,7 @@ func (m *Manager) post(endpoint string, form url.Values, bearer string) (map[str
 		request.Header.Set("Authorization", "Bearer "+bearer)
 		request.Header.Set("ms-teams-authz-type", "TokenRefresh")
 	}
-	response, err := m.HTTP.Do(request)
+	response, err := web.Client(requestTimeout, ipv4Only).Do(request)
 	if err != nil {
 		return nil, config.Errorf(
 			"Could not reach Microsoft authentication. Retry; your saved credential has been kept.",

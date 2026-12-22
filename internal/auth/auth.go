@@ -6,17 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/riccardopll/m365/internal/config"
-	"github.com/riccardopll/m365/internal/web"
 )
 
 const (
@@ -27,6 +26,7 @@ const (
 	teamsScope      = "https://api.spaces.skype.com/.default offline_access openid profile"
 	sessionFile     = "session.json"
 	minLifetime     = 300 * time.Second
+	requestTimeout  = 20 * time.Second
 	verificationURL = "https://microsoft.com/devicelogin"
 )
 
@@ -44,6 +44,7 @@ type Session struct {
 	GraphScopes    string  `json:"graph_scopes"`
 	SkypeToken     string  `json:"skype_token"`
 	SkypeID        string  `json:"skype_id"`
+	IPv4Only       bool    `json:"ipv4_only"`
 }
 
 // Name is what `--account` selects a login by.
@@ -63,6 +64,7 @@ type GraphCredentials struct {
 	AccessToken string
 	ExpiresAt   time.Time
 	Scopes      []string
+	IPv4Only    bool
 }
 
 type TeamsCredentials struct {
@@ -71,17 +73,20 @@ type TeamsCredentials struct {
 	DisplayName string
 	Region      string
 	SkypeID     string
+	IPv4Only    bool
 }
 
 type Account struct {
 	Name        string
 	DisplayName string
 	Tenant      string
+	IPv4Only    bool
 }
 
 type SignIn struct {
 	DisplayName string
 	Username    string
+	IPv4Only    bool
 	MailError   error
 	TeamsError  error
 }
@@ -90,7 +95,6 @@ type Manager struct {
 	Dir         string
 	LoginURL    string
 	AuthzURL    string
-	HTTP        *http.Client
 	Stderr      io.Writer
 	OpenBrowser func(target string)
 	Sleep       func(time.Duration)
@@ -101,7 +105,6 @@ func NewManager() *Manager {
 		Dir:         config.Dir(),
 		LoginURL:    "https://login.microsoftonline.com",
 		AuthzURL:    "https://authsvc.teams.microsoft.com/v1.0/authz",
-		HTTP:        web.Client(20 * time.Second),
 		Stderr:      os.Stderr,
 		OpenBrowser: openBrowser,
 		Sleep:       time.Sleep,
@@ -255,6 +258,7 @@ func graphCredentials(session Session) (GraphCredentials, error) {
 		AccessToken: session.GraphToken,
 		ExpiresAt:   unixTime(session.GraphExpiresAt),
 		Scopes:      scopes,
+		IPv4Only:    session.IPv4Only,
 	}, nil
 }
 
@@ -286,6 +290,7 @@ func teamsCredentials(session Session) (TeamsCredentials, error) {
 		DisplayName: session.DisplayName,
 		Region:      region,
 		SkypeID:     skypeID,
+		IPv4Only:    session.IPv4Only,
 	}, nil
 }
 
@@ -334,7 +339,7 @@ func (m *Manager) refresh(session Session, scope string) (map[string]any, error)
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {session.RefreshToken},
 		"scope":         {scope},
-	}, "")
+	}, "", session.IPv4Only)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +388,7 @@ func (m *Manager) renewTeams(session Session, save func(Session) error) (Session
 	if err := save(session); err != nil {
 		return session, err
 	}
-	exchanged, err := m.post(m.AuthzURL, nil, accessToken)
+	exchanged, err := m.post(m.AuthzURL, nil, accessToken, session.IPv4Only)
 	if err != nil {
 		return session, err
 	}
@@ -412,6 +417,7 @@ type LoginOptions struct {
 	Tenant      string
 	ClientID    string
 	OpenBrowser bool
+	IPv4Only    *bool
 }
 
 // Login signs an account in with a device code and saves it next to the existing logins.
@@ -428,9 +434,13 @@ func (m *Manager) Login(options LoginOptions) (SignIn, error) {
 			return SignIn{}, err
 		}
 	}
+	ipv4Only, err := m.signInIPv4Only(options.IPv4Only)
+	if err != nil {
+		return SignIn{}, err
+	}
 	device, err := m.post(m.endpoint(tenant, "devicecode"), url.Values{
 		"client_id": {clientID}, "scope": {graphScope},
-	}, "")
+	}, "", ipv4Only)
 	if err != nil {
 		return SignIn{}, err
 	}
@@ -467,7 +477,7 @@ func (m *Manager) Login(options LoginOptions) (SignIn, error) {
 			"client_id":   {clientID},
 			"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
 			"device_code": {deviceCode},
-		}, "")
+		}, "", ipv4Only)
 		var oauthErr *OAuthError
 		if errors.As(err, &oauthErr) && oauthErr.Code == "authorization_pending" {
 			continue
@@ -493,7 +503,7 @@ func (m *Manager) Login(options LoginOptions) (SignIn, error) {
 	if err != nil {
 		return SignIn{}, err
 	}
-	session := Session{ClientID: clientID, RefreshToken: refreshToken}
+	session := Session{ClientID: clientID, RefreshToken: refreshToken, IPv4Only: ipv4Only}
 	session.DisplayName, _ = identity["name"].(string)
 	session.Username, _ = identity["preferred_username"].(string)
 	session.AccountID, _ = identity["oid"].(string)
@@ -510,7 +520,19 @@ func (m *Manager) Login(options LoginOptions) (SignIn, error) {
 	if session, err = withGraphTokens(session, result); err != nil {
 		return SignIn{}, err
 	}
-	return m.completeSignIn(session)
+	return m.completeSignIn(session, options.IPv4Only)
+}
+
+func (m *Manager) signInIPv4Only(chosen *bool) (bool, error) {
+	if chosen != nil {
+		return *chosen, nil
+	}
+	sessions, err := m.readSessions()
+	var invalid invalidStoreError
+	if err != nil && !errors.As(err, &invalid) {
+		return false, err
+	}
+	return slices.ContainsFunc(sessions, func(session Session) bool { return session.IPv4Only }), nil
 }
 
 func seconds(value float64) time.Duration {
@@ -519,7 +541,7 @@ func seconds(value float64) time.Duration {
 
 // completeSignIn fetches the Teams credential for a freshly authenticated session and saves
 // it. A sign-in that can reach only one of mail and Teams is still saved.
-func (m *Manager) completeSignIn(session Session) (SignIn, error) {
+func (m *Manager) completeSignIn(session Session, ipv4Only *bool) (SignIn, error) {
 	signIn := SignIn{DisplayName: session.DisplayName, Username: session.Name()}
 	_, signIn.MailError = graphCredentials(session)
 	withTeams, teamsErr := m.renewTeams(session, func(Session) error { return nil })
@@ -537,6 +559,12 @@ func (m *Manager) completeSignIn(session Session) (SignIn, error) {
 		}
 		sessions = nil
 	}
+	if ipv4Only == nil {
+		withTeams.IPv4Only = slices.ContainsFunc(sessions, func(saved Session) bool {
+			return saved.IPv4Only && strings.EqualFold(saved.Name(), withTeams.Name())
+		})
+	}
+	signIn.IPv4Only = withTeams.IPv4Only
 	return signIn, m.writeSessions(withSession(sessions, withTeams))
 }
 
@@ -625,8 +653,21 @@ func (m *Manager) RenewedSession(account string) (Session, error) {
 	})
 }
 
+func (m *Manager) SetIPv4Only(account string, ipv4Only bool) (Account, error) {
+	session, err := m.update(account, func(session Session, _ func(Session) error) (Session, error) {
+		session.IPv4Only = ipv4Only
+		return session, nil
+	})
+	return describe(session), err
+}
+
 func describe(session Session) Account {
-	return Account{Name: session.Name(), DisplayName: session.DisplayName, Tenant: session.Tenant}
+	return Account{
+		Name:        session.Name(),
+		DisplayName: session.DisplayName,
+		Tenant:      session.Tenant,
+		IPv4Only:    session.IPv4Only,
+	}
 }
 
 func (m *Manager) Accounts() ([]Account, error) {

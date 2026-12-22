@@ -13,13 +13,22 @@ import (
 
 func (a *App) accountCommands() []*cobra.Command {
 	var options auth.LoginOptions
-	var noBrowser bool
+	var noBrowser, loginIPv4Only bool
 	login := &cobra.Command{
 		Use:   "login",
 		Short: "Sign in a Microsoft work or school account for mail and Teams; repeat to add another",
-		Args:  cobra.NoArgs,
-		RunE: a.run(func(*cobra.Command, []string) (any, error) {
+		Long: "Sign in a Microsoft work or school account for mail and Teams; repeat to add another.\n\n" +
+			"Pass --ipv4-only to connect to Microsoft only over IPv4 for this account, from the sign-in " +
+			"on. Without the flag, an account that is signed in again keeps its setting, and the " +
+			"sign-in uses IPv4 when any saved account is IPv4-only. Pass --ipv4-only=false to turn it " +
+			"off. See `m365 accounts set --help`.",
+		Args: cobra.NoArgs,
+		RunE: a.run(func(command *cobra.Command, _ []string) (any, error) {
 			options.OpenBrowser = !noBrowser
+			options.IPv4Only = nil
+			if command.Flags().Changed("ipv4-only") {
+				options.IPv4Only = &loginIPv4Only
+			}
 			signIn, err := a.Auth.Login(options)
 			if err != nil {
 				return nil, err
@@ -31,6 +40,8 @@ func (a *App) accountCommands() []*cobra.Command {
 	login.Flags().StringVar(&options.ClientID, "client-id", "",
 		"Sign in through your own app registration instead of the default")
 	login.Flags().BoolVar(&noBrowser, "no-browser", false, "Print the sign-in URL and code")
+	login.Flags().BoolVar(&loginIPv4Only, "ipv4-only", false,
+		"Connect to Microsoft only over IPv4 for this account")
 
 	logout := &cobra.Command{
 		Use:   "logout",
@@ -62,11 +73,40 @@ func (a *App) accountCommands() []*cobra.Command {
 			records := make([]any, len(accounts))
 			for i, account := range accounts {
 				records[i] = record(field("account", account.Name),
-					field("name", account.DisplayName), field("tenant", account.Tenant))
+					field("name", account.DisplayName), field("tenant", account.Tenant),
+					field("ipv4_only", account.IPv4Only))
 			}
 			return records, nil
 		}),
 	}
+
+	var ipv4Only bool
+	set := &cobra.Command{
+		Use:   "set",
+		Short: "Change a signed-in account's settings",
+		Long: "Change a signed-in account's settings.\n\n" +
+			"--ipv4-only makes every connection m365 opens to Microsoft for the account (sign-in, " +
+			"mail, Teams, and m365 watch) use IPv4, and fail when IPv4 is unavailable. It is off by " +
+			"default; turn it off again with --ipv4-only=false. A running m365 watch applies a change " +
+			"at its next check.\n\n" +
+			"It does not cover webhooks, the browser used to sign in, or the push Worker, which " +
+			"connects to Microsoft from Cloudflare. Behind an HTTP proxy it covers the connection to " +
+			"the proxy.",
+		Example: "  m365 accounts set --account work --ipv4-only\n" +
+			"  m365 accounts set --account work --ipv4-only=false",
+		Args: cobra.NoArgs,
+		RunE: a.run(func(*cobra.Command, []string) (any, error) {
+			account, err := a.Auth.SetIPv4Only(a.account, ipv4Only)
+			if err != nil {
+				return nil, err
+			}
+			return record(field("ok", true), field("account", account.Name),
+				field("ipv4_only", account.IPv4Only)), nil
+		}),
+	}
+	set.Flags().BoolVar(&ipv4Only, "ipv4-only", false, "Connect to Microsoft only over IPv4 for this account")
+	_ = set.MarkFlagRequired("ipv4-only")
+	accounts.AddCommand(set)
 
 	var refresh bool
 	doctor := &cobra.Command{
@@ -102,6 +142,7 @@ func signInRecord(signIn auth.SignIn) toon.Object {
 		field("ok", true),
 		field("account", signIn.DisplayName),
 		field("username", signIn.Username),
+		field("ipv4_only", signIn.IPv4Only),
 		field("mail", signIn.MailError == nil),
 		field("teams", signIn.TeamsError == nil),
 	}

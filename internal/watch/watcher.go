@@ -60,7 +60,7 @@ type Summary struct {
 func New(dir string) *Watcher {
 	return &Watcher{
 		Dir:  dir,
-		HTTP: web.Client(webhookTimeout),
+		HTTP: web.Client(webhookTimeout, false),
 		Log:  io.Discard,
 		Now:  time.Now,
 	}
