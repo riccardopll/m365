@@ -2,13 +2,13 @@ package cli
 
 import (
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 	toon "github.com/toon-format/toon-go"
 
 	"github.com/riccardopll/m365/internal/push"
+	"github.com/riccardopll/m365/internal/watch"
 )
 
 type subscriptionStatus struct {
@@ -24,37 +24,16 @@ type subscriptionStatus struct {
 }
 
 type workerStatus struct {
-	Accounts []struct {
-		Account     string `json:"account"`
-		DisplayName string `json:"display_name"`
-	} `json:"accounts"`
 	Routes []struct {
 		Account string `json:"account"`
 		Kind    string `json:"kind"`
 		URL     string `json:"url"`
 	} `json:"routes"`
-	SkipRules     []skipRule           `json:"skip_rules"`
+	SkipRules     []watch.SkipRule     `json:"skip_rules"`
 	Subscriptions []subscriptionStatus `json:"subscriptions"`
 	Pending       int                  `json:"pending"`
-	Deliveries    []loggedEvent        `json:"deliveries"`
-	Skipped       []loggedEvent        `json:"skipped"`
-}
-
-type skipRule struct {
-	Account string `json:"account"`
-	Kind    string `json:"kind"`
-	Rule    string `json:"rule"`
-	Created string `json:"created"`
-}
-
-type loggedEvent struct {
-	At      string  `json:"at"`
-	Account string  `json:"account"`
-	Kind    string  `json:"kind"`
-	EventID string  `json:"event_id"`
-	Outcome string  `json:"outcome"`
-	Detail  string  `json:"detail"`
-	Rule    *string `json:"rule"`
+	Deliveries    []watch.LogEntry     `json:"deliveries"`
+	Skipped       []watch.LogEntry     `json:"skipped"`
 }
 
 func optional(value *string) any {
@@ -114,7 +93,16 @@ func (a *App) pushClient() (*push.Client, error) {
 	return push.NewClient(connection), nil
 }
 
-func (a *App) pushAccount() (string, error) {
+func (a *App) selection(kindValues []string) ([]string, string, error) {
+	selected, err := kinds(kindValues)
+	if err != nil {
+		return nil, "", err
+	}
+	account, err := a.accountKey()
+	return selected, account, err
+}
+
+func (a *App) accountKey() (string, error) {
 	account, err := a.Auth.Resolve(a.account)
 	return strings.ToLower(account.Name), err
 }
@@ -166,30 +154,14 @@ func (a *App) pushCommand() *cobra.Command {
 				routes[i] = record(field("account", route.Account), field("kind", route.Kind),
 					field("url", route.URL))
 			}
-			deliveries := make([]any, len(status.Deliveries))
-			for i, delivery := range status.Deliveries {
-				deliveries[i] = record(field("at", delivery.At), field("account", delivery.Account),
-					field("kind", delivery.Kind), field("outcome", delivery.Outcome),
-					field("detail", delivery.Detail), field("event_id", delivery.EventID))
-			}
-			rules := make([]any, len(status.SkipRules))
-			for i, rule := range status.SkipRules {
-				rules[i] = record(field("account", rule.Account), field("kind", rule.Kind), field("rule", rule.Rule))
-			}
-			skipped := make([]any, len(status.Skipped))
-			for i, entry := range status.Skipped {
-				skipped[i] = record(field("at", entry.At), field("account", entry.Account),
-					field("kind", entry.Kind), field("rule", optional(entry.Rule)), field("detail", entry.Detail),
-					field("event_id", entry.EventID))
-			}
 			return record(
 				field("worker", client.Connection.URL),
 				field("routes", routes),
-				field("skip_rules", rules),
+				field("skip_rules", skipRuleRecords(status.SkipRules)),
 				field("subscriptions", subscriptionRecords(status.Subscriptions)),
 				field("pending_deliveries", status.Pending),
-				field("recent_deliveries", deliveries),
-				field("recent_skipped", skipped),
+				field("recent_deliveries", deliveryRecords(status.Deliveries)),
+				field("recent_skipped", skippedRecords(status.Skipped)),
 			), nil
 		}),
 	}
@@ -209,7 +181,7 @@ func (a *App) pushCommand() *cobra.Command {
 			if err != nil {
 				return nil, err
 			}
-			account, err := a.pushAccount()
+			account, err := a.accountKey()
 			if err != nil {
 				return nil, err
 			}
@@ -244,118 +216,6 @@ func (a *App) pushCommand() *cobra.Command {
 		}),
 	}
 	kindFlag(routeRemove, &removeKinds)
-
-	var skipAddKinds []string
-	skipAdd := &cobra.Command{
-		Use:   "add <rule>...",
-		Short: "Stop sending an account's items from matching senders to its webhook",
-		Long:  "Stop sending an account's items from matching senders to its webhook.\n\n" + skipRulesHelp,
-		Example: "  m365 push skip add --account work --kind mail alerts@example.com\n" +
-			"  m365 push skip add --account work --kind mail example.org 'no-reply@*'",
-		Args: cobra.MinimumNArgs(1),
-		RunE: a.run(func(_ *cobra.Command, args []string) (any, error) {
-			return a.changeSkipRules(http.MethodPut, "added", skipAddKinds, args)
-		}),
-	}
-	kindFlag(skipAdd, &skipAddKinds)
-
-	var skipRemoveKinds []string
-	skipRemove := &cobra.Command{
-		Use:     "remove <rule>...",
-		Short:   "Send an account's items from matching senders to its webhook again",
-		Example: "  m365 push skip remove --account work --kind mail alerts@example.com",
-		Args:    cobra.MinimumNArgs(1),
-		RunE: a.run(func(_ *cobra.Command, args []string) (any, error) {
-			return a.changeSkipRules(http.MethodDelete, "removed", skipRemoveKinds, args)
-		}),
-	}
-	kindFlag(skipRemove, &skipRemoveKinds)
-
-	var skipListKinds []string
-	skipList := &cobra.Command{
-		Use:   "list",
-		Short: "List the skip rules of every account, or of the one given with --account",
-		Args:  cobra.NoArgs,
-		RunE: a.run(func(*cobra.Command, []string) (any, error) {
-			var selected []string
-			if len(skipListKinds) > 0 {
-				var err error
-				if selected, err = kinds(skipListKinds); err != nil {
-					return nil, err
-				}
-			}
-			account := ""
-			if a.account != "" {
-				var err error
-				if account, err = a.pushAccount(); err != nil {
-					return nil, err
-				}
-			}
-			client, err := a.pushClient()
-			if err != nil {
-				return nil, err
-			}
-			var listed struct {
-				SkipRules []skipRule `json:"skip_rules"`
-			}
-			if err := client.Call(http.MethodGet, "/admin/skip-rules", nil, &listed); err != nil {
-				return nil, err
-			}
-			rules := []any{}
-			for _, rule := range listed.SkipRules {
-				if (account != "" && rule.Account != account) || (selected != nil && !slices.Contains(selected, rule.Kind)) {
-					continue
-				}
-				rules = append(rules, record(field("account", rule.Account), field("kind", rule.Kind),
-					field("rule", rule.Rule), field("created", rule.Created)))
-			}
-			return rules, nil
-		}),
-	}
-	skipList.Flags().StringSliceVar(&skipListKinds, "kind", nil, "Only mail, teams, or both (comma-separated)")
-
-	var skipCheckKinds []string
-	skipCheck := &cobra.Command{
-		Use:     "check <sender>...",
-		Short:   "Tell whether an account's rules would skip an item from a sender, without sending anything",
-		Example: "  m365 push skip check --account work --kind mail alerts@example.com someone@example.net",
-		Args:    cobra.MinimumNArgs(1),
-		RunE: a.run(func(_ *cobra.Command, args []string) (any, error) {
-			selected, err := kinds(skipCheckKinds)
-			if err != nil {
-				return nil, err
-			}
-			account, err := a.pushAccount()
-			if err != nil {
-				return nil, err
-			}
-			client, err := a.pushClient()
-			if err != nil {
-				return nil, err
-			}
-			var results []any
-			for _, kind := range selected {
-				for _, sender := range args {
-					var outcome struct {
-						Skipped bool    `json:"skipped"`
-						Rule    *string `json:"rule"`
-					}
-					body := map[string]string{"sender": sender}
-					if err := client.Call(http.MethodPost, push.Path("skip-check", account, kind), body, &outcome); err != nil {
-						return nil, err
-					}
-					results = append(results, record(field("account", account), field("kind", kind),
-						field("sender", sender), field("skipped", outcome.Skipped), field("rule", optional(outcome.Rule))))
-				}
-			}
-			return results, nil
-		}),
-	}
-	kindFlag(skipCheck, &skipCheckKinds)
-
-	skip := group("skip", "Keep items from chosen senders away from an account's webhook",
-		skipAdd, skipList, skipRemove, skipCheck)
-	skip.Long = "Keep items from chosen senders away from an account's webhook.\n\n" + skipRulesHelp
 
 	var subscribeKinds []string
 	var folder string
@@ -492,11 +352,7 @@ func (a *App) pushCommand() *cobra.Command {
 		Short: "Send a signed test event to an account's webhook",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
-			selected, err := kinds(testKinds)
-			if err != nil {
-				return nil, err
-			}
-			account, err := a.pushAccount()
+			selected, account, err := a.selection(testKinds)
 			if err != nil {
 				return nil, err
 			}
@@ -532,7 +388,11 @@ func (a *App) pushCommand() *cobra.Command {
 	push := group("push", "Forward new mail and Teams messages to webhooks through the push Worker",
 		connect, status,
 		group("route", "Choose the webhook for an account's mail or Teams messages", routeSet, routeRemove),
-		skip, subscribe, unsubscribe, renew, retry, test)
+		a.skipCommand("push", skipRulesHelp, func() (skipRules, error) {
+			client, err := a.pushClient()
+			return workerSkipRules{client}, err
+		}),
+		subscribe, unsubscribe, renew, retry, test)
 	push.Long = pushHelp
 	return push
 }
@@ -589,64 +449,14 @@ Each request is signed with its route's secret:
 
   X-M365-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`
 
-const skipRuleSyntax = `A rule is matched, ignoring case, against the sender's address for mail, and against the
-sender's name or Teams ID for Teams messages:
-
-  alerts@example.com   that address only
-  example.com          any address at example.com or one of its subdomains; @example.com works too
-  no-reply@*           * stands for any run of characters, so *@*.example.com covers every subdomain
-
-Quote a rule that has a * so the shell leaves it alone.`
-
 const skipRulesHelp = skipRuleSyntax + `
 
 The Worker keeps the rules per account and kind and applies them at once, without a redeploy.
 A skipped item is not sent to the webhook; "m365 push status" lists it under recent_skipped
 with the rule that matched. Alerts (sign_in_failed and sign_in_restored) are never skipped.`
 
-func (a *App) changeSkipRules(method, outcome string, kindValues, rules []string) (any, error) {
-	selected, err := kinds(kindValues)
-	if err != nil {
-		return nil, err
-	}
-	for _, rule := range rules {
-		if err := nonEmpty("a skip rule", rule); err != nil {
-			return nil, err
-		}
-	}
-	account, err := a.pushAccount()
-	if err != nil {
-		return nil, err
-	}
-	client, err := a.pushClient()
-	if err != nil {
-		return nil, err
-	}
-	var body any
-	if method == http.MethodPut {
-		body = map[string]string{}
-	}
-	var results []any
-	for _, kind := range selected {
-		for _, rule := range rules {
-			var changed map[string]any
-			path := push.Path("skip-rules", account, kind, strings.TrimSpace(rule))
-			if err := client.Call(method, path, body, &changed); err != nil {
-				return nil, err
-			}
-			results = append(results, record(field("account", account), field("kind", kind),
-				field("rule", changed["rule"]), field(outcome, changed[outcome] == true)))
-		}
-	}
-	return results, nil
-}
-
 func (a *App) removeEach(collection string, kindValues []string) (any, error) {
-	selected, err := kinds(kindValues)
-	if err != nil {
-		return nil, err
-	}
-	account, err := a.pushAccount()
+	selected, account, err := a.selection(kindValues)
 	if err != nil {
 		return nil, err
 	}

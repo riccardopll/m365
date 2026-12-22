@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 	toon "github.com/toon-format/toon-go"
 
+	"github.com/riccardopll/m365/internal/parallel"
 	"github.com/riccardopll/m365/internal/teams"
 )
 
@@ -128,8 +129,12 @@ func unreadMessages(client *teams.Client, limit int) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	unknown, total := 0, 0
-	chats := []any{}
+	type unreadChat struct {
+		conversation map[string]any
+		horizon      int64
+	}
+	unknown := 0
+	var unread []unreadChat
 	for _, conversation := range conversations {
 		if isInternalStream(conversation) {
 			continue
@@ -141,15 +146,29 @@ func unreadMessages(client *teams.Client, limit int) (any, error) {
 			unknown++
 			continue
 		}
-		if lastID <= horizon {
-			continue
+		if lastID > horizon {
+			unread = append(unread, unreadChat{conversation, horizon})
 		}
+	}
+	type page struct {
+		messages  []any
+		truncated bool
+	}
+	pages, err := parallel.Map(4, unread, func(chat unreadChat) (page, error) {
+		id, _ := chat.conversation["id"].(string)
+		messages, truncated, err := readPage(client, id, limit, &chat.horizon)
+		return page{messages, truncated}, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	total := 0
+	chats := make([]any, len(unread))
+	for i, chat := range unread {
+		conversation, messages := chat.conversation, pages[i].messages
+		total += len(messages)
 		id, _ := conversation["id"].(string)
-		found, truncated, err := readPage(client, id, limit, &horizon)
-		if err != nil {
-			return nil, err
-		}
-		total += len(found)
+		lastMessage, _ := conversation["lastMessage"].(map[string]any)
 		name := id
 		thread, _ := conversation["threadProperties"].(map[string]any)
 		if topic, _ := thread["topic"].(string); topic != "" {
@@ -161,11 +180,11 @@ func unreadMessages(client *teams.Client, limit int) (any, error) {
 		if chatType == "" {
 			chatType, _ = conversation["type"].(string)
 		}
-		chats = append(chats, record(
+		chats[i] = record(
 			field("name", name), field("id", id), field("type", chatType),
-			field("message_count", len(found)), field("possibly_truncated", truncated),
-			field("messages", found),
-		))
+			field("message_count", len(messages)), field("possibly_truncated", pages[i].truncated),
+			field("messages", messages),
+		)
 	}
 	return record(
 		field("unread_chat_count", len(chats)),

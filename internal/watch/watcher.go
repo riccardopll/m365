@@ -2,6 +2,7 @@ package watch
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/riccardopll/m365/internal/config"
 	"github.com/riccardopll/m365/internal/mail"
 	"github.com/riccardopll/m365/internal/teams"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 const (
@@ -26,7 +28,6 @@ const (
 	teamsPageSize    = 50
 	webhookTimeout   = 15 * time.Second
 	refusalExcerpt   = 300
-	seenKept         = 14 * 24 * time.Hour
 	threadsKept      = 90 * 24 * time.Hour
 	logKept          = 200
 	alertsPerDay     = 6
@@ -58,15 +59,10 @@ type Summary struct {
 
 func New(dir string) *Watcher {
 	return &Watcher{
-		Dir: dir,
-		HTTP: &http.Client{
-			Timeout: webhookTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		Log: io.Discard,
-		Now: time.Now,
+		Dir:  dir,
+		HTTP: web.Client(webhookTimeout),
+		Log:  io.Discard,
+		Now:  time.Now,
 	}
 }
 
@@ -100,10 +96,11 @@ func (w *Watcher) Run(ctx context.Context, interval time.Duration) error {
 }
 
 type cycle struct {
-	w        *Watcher
-	settings Settings
-	state    *State
-	summary  Summary
+	w           *Watcher
+	settings    Settings
+	state       *State
+	summary     Summary
+	unreachable map[string]bool
 }
 
 func (w *Watcher) Cycle(ctx context.Context) (Summary, error) {
@@ -115,16 +112,13 @@ func (w *Watcher) Cycle(ctx context.Context) (Summary, error) {
 	if err != nil {
 		return Summary{}, err
 	}
-	run := &cycle{w: w, settings: settings, state: state}
+	run := &cycle{w: w, settings: settings, state: state, unreachable: map[string]bool{}}
 	run.forgetUnrouted()
 	for _, route := range w.Routes(settings) {
 		if ctx.Err() != nil {
 			break
 		}
 		run.poll(route)
-		if err := run.save(); err != nil {
-			return run.summary, err
-		}
 	}
 	if err := run.deliverDue(ctx); err != nil {
 		return run.summary, err
@@ -208,7 +202,7 @@ func (c *cycle) pollMail(route Route, account *AccountState) error {
 	}
 	state := account.Mail
 	if state == nil || state.FolderID != route.FolderID {
-		state = &MailState{FolderID: route.FolderID, Cursor: c.now().UTC().Format(cursorTimeFormat), Seen: map[string]int64{}}
+		state = &MailState{FolderID: route.FolderID, Cursor: c.now().UTC().Format(cursorTimeFormat)}
 		account.Mail = state
 	}
 	if state.Seen == nil {
@@ -217,8 +211,9 @@ func (c *cycle) pollMail(route Route, account *AccountState) error {
 	cursor, err := time.Parse(cursorTimeFormat, state.Cursor)
 	if err != nil {
 		cursor = c.now().UTC().Truncate(time.Second)
+		state.Cursor = cursor.Format(cursorTimeFormat)
 	}
-	listed, err := client.ListReceivedSince(route.FolderID, cursor.Format(cursorTimeFormat), mailPageSize)
+	listed, err := client.ListReceivedSince(route.FolderID, state.Cursor, mailPageSize)
 	if err != nil {
 		return err
 	}
@@ -226,39 +221,42 @@ func (c *cycle) pollMail(route Route, account *AccountState) error {
 	for _, summary := range listed {
 		id, _ := summary["id"].(string)
 		received, valid := parseReceived(summary["receivedDateTime"])
+		received = received.Truncate(time.Second)
 		if id == "" || !valid || received.Before(cursor) {
 			continue
 		}
 		if state.Seen[id] == 0 {
-			message, err := client.GetMessage(id, false)
-			var apiErr *mail.APIError
-			if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
-				state.Seen[id] = c.now().UnixMilli()
-				continue
-			}
-			if err != nil {
+			if err := c.forwardMail(client, route.Account, id); err != nil {
 				return err
 			}
-			var attachments []map[string]any
-			if hasAttachments, _ := message["hasAttachments"].(bool); hasAttachments {
-				if attachments, err = client.ListAttachments(id); err != nil {
-					return err
-				}
-			}
-			data := MailData(message, attachments)
-			if err := c.enqueue(route.Account, KindMail, KindMail, id, data, SendersOf(KindMail, data),
-				skippedDetail(KindMail, data)); err != nil {
-				return err
-			}
-			state.Seen[id] = c.now().UnixMilli()
 		}
-		if truncated := received.Truncate(time.Second); truncated.After(cursor) {
-			cursor = truncated
+		if received.After(cursor) {
+			cursor = received
+			state.Cursor = cursor.Format(cursorTimeFormat)
+			clear(state.Seen)
 		}
-		state.Cursor = cursor.Format(cursorTimeFormat)
+		state.Seen[id] = c.now().UnixMilli()
 	}
-	state.Cursor = cursor.Format(cursorTimeFormat)
 	return nil
+}
+
+func (c *cycle) forwardMail(client *mail.Client, account, id string) error {
+	message, err := client.GetMessage(id, false)
+	var apiErr *mail.APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var attachments []map[string]any
+	if hasAttachments, _ := message["hasAttachments"].(bool); hasAttachments {
+		if attachments, err = client.ListAttachments(id); err != nil {
+			return err
+		}
+	}
+	data := MailData(message, attachments)
+	return c.enqueue(account, KindMail, KindMail, id, data, SendersOf(KindMail, data), skippedDetail(KindMail, data))
 }
 
 func messageID(message map[string]any) string {
@@ -276,45 +274,47 @@ func latestMessage(conversation map[string]any) int64 {
 	return id
 }
 
+type teamsSession struct {
+	connect  func(forceRefresh bool) (*teams.Client, string, error)
+	client   *teams.Client
+	senderID string
+}
+
+func (s *teamsSession) open(forceRefresh bool) (err error) {
+	s.client, s.senderID, err = s.connect(forceRefresh)
+	return err
+}
+
+func (s *teamsSession) list(request func() ([]map[string]any, error)) ([]map[string]any, error) {
+	found, err := request()
+	var apiErr *teams.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
+		return found, err
+	}
+	if err := s.open(true); err != nil {
+		return nil, err
+	}
+	return request()
+}
+
 func (c *cycle) pollTeams(route Route, account *AccountState) error {
-	var client *teams.Client
-	var senderID string
-	connect := func(forceRefresh bool) error {
-		var err error
-		client, senderID, err = c.w.Teams(route.Account, forceRefresh)
+	session := &teamsSession{connect: func(forceRefresh bool) (*teams.Client, string, error) {
+		return c.w.Teams(route.Account, forceRefresh)
+	}}
+	if err := session.open(false); err != nil {
 		return err
 	}
-	call := func(request func() error) error {
-		err := request()
-		var apiErr *teams.APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
-			if err := connect(true); err != nil {
-				return err
-			}
-			return request()
-		}
-		return err
-	}
-	if err := connect(false); err != nil {
-		return err
-	}
-	var conversations []map[string]any
-	if err := call(func() (err error) {
-		conversations, err = client.ListConversations()
-		return err
-	}); err != nil {
+	conversations, err := session.list(func() ([]map[string]any, error) { return session.client.ListConversations() })
+	if err != nil {
 		return err
 	}
 	c.signInWorks(route.Account, resourceTeams)
-	var watched []map[string]any
-	for _, conversation := range conversations {
-		if IsWatchedConversation(conversation) {
-			watched = append(watched, conversation)
-		}
-	}
+	watched := slices.DeleteFunc(conversations, func(conversation map[string]any) bool {
+		return !IsWatchedConversation(conversation)
+	})
 	state := account.Teams
 	if state == nil {
-		state = &TeamsState{Seen: map[string]int64{}, Threads: map[string]int64{}}
+		state = &TeamsState{}
 		for _, conversation := range watched {
 			state.Since = max(state.Since, latestMessage(conversation))
 		}
@@ -327,67 +327,68 @@ func (c *cycle) pollTeams(route Route, account *AccountState) error {
 	if state.Threads == nil {
 		state.Threads = map[string]int64{}
 	}
-	filtered := !route.Unfiltered
 	for _, conversation := range watched {
-		id := conversationID(conversation)
-		known, ok := state.Seen[id]
+		known, ok := state.Seen[conversationID(conversation)]
 		if !ok {
 			known = state.Since
 		}
-		latest := latestMessage(conversation)
-		if latest <= known {
+		if latestMessage(conversation) <= known {
 			continue
 		}
-		var messages []map[string]any
-		if err := call(func() (err error) {
-			messages, err = client.ListMessages(id, teamsPageSize)
-			return err
-		}); err != nil {
+		if err := c.pollConversation(route, session, state, conversation, known); err != nil {
 			return err
 		}
-		if filtered && !IsDirectChat(conversation) {
-			for _, message := range messages {
-				if IsFromAccount(message, senderID) {
-					state.Threads[id+"\n"+ThreadOf(message)] = c.now().UnixMilli()
-				}
-			}
-		}
-		var fresh []map[string]any
+	}
+	return nil
+}
+
+func (c *cycle) pollConversation(
+	route Route, session *teamsSession, state *TeamsState, conversation map[string]any, known int64,
+) error {
+	id := conversationID(conversation)
+	messages, err := session.list(func() ([]map[string]any, error) { return session.client.ListMessages(id, teamsPageSize) })
+	if err != nil {
+		return err
+	}
+	filtered := !route.Unfiltered
+	if filtered && !IsDirectChat(conversation) {
 		for _, message := range messages {
-			if number, _ := teams.NumericMessageID(message); number > known {
-				fresh = append(fresh, message)
+			if IsFromAccount(message, session.senderID) {
+				state.Threads[id+"\n"+ThreadOf(message)] = c.now().UnixMilli()
 			}
 		}
-		slices.SortStableFunc(fresh, func(left, right map[string]any) int {
-			leftID, _ := teams.NumericMessageID(left)
-			rightID, _ := teams.NumericMessageID(right)
-			return int(min(max(leftID-rightID, -1), 1))
-		})
-		seen := latest
-		for _, message := range fresh {
-			number, _ := teams.NumericMessageID(message)
-			seen = max(seen, number)
-			if !IsNewMessageForAccount(conversation, message, senderID) {
+	}
+	slices.SortStableFunc(messages, func(left, right map[string]any) int {
+		leftID, _ := teams.NumericMessageID(left)
+		rightID, _ := teams.NumericMessageID(right)
+		return cmp.Compare(leftID, rightID)
+	})
+	seen := latestMessage(conversation)
+	for _, message := range messages {
+		number, _ := teams.NumericMessageID(message)
+		if number <= known {
+			continue
+		}
+		seen = max(seen, number)
+		if !IsNewMessageForAccount(conversation, message, session.senderID) {
+			continue
+		}
+		itemID := id + "/" + messageID(message)
+		data := TeamsData(conversation, message)
+		detail := skippedDetail(KindTeams, data)
+		if filtered {
+			inThread := state.Threads[id+"\n"+ThreadOf(message)] != 0
+			if reason := TeamsSkipReason(conversation, message, session.senderID, inThread); reason != "" {
+				c.summary.Skipped++
+				c.log(route.Account, KindTeams, EventID(route.Account, KindTeams, itemID), "skipped", detail+": "+reason, nil)
 				continue
 			}
-			itemID := id + "/" + messageID(message)
-			data := TeamsData(conversation, message)
-			if filtered {
-				inThread := state.Threads[id+"\n"+ThreadOf(message)] != 0
-				if reason := TeamsSkipReason(conversation, message, senderID, inThread); reason != "" {
-					c.summary.Skipped++
-					c.log(route.Account, KindTeams, EventID(route.Account, KindTeams, itemID), "skipped",
-						skippedDetail(KindTeams, data)+": "+reason, nil)
-					continue
-				}
-			}
-			if err := c.enqueue(route.Account, KindTeams, KindTeams, itemID, data, SendersOf(KindTeams, data),
-				skippedDetail(KindTeams, data)); err != nil {
-				return err
-			}
 		}
-		state.Seen[id] = seen
+		if err := c.enqueue(route.Account, KindTeams, KindTeams, itemID, data, SendersOf(KindTeams, data), detail); err != nil {
+			return err
+		}
 	}
+	state.Seen[id] = seen
 	return nil
 }
 
@@ -504,7 +505,8 @@ func (c *cycle) deliverDue(ctx context.Context) error {
 			return nil
 		}
 		item := &c.state.Outbox[i]
-		if item.NextAttempt > c.now().UnixMilli() {
+		route, _ := c.settings.Route(item.Account, item.RouteKind)
+		if item.NextAttempt > c.now().UnixMilli() || c.unreachable[route.URL] {
 			i++
 			continue
 		}
@@ -545,6 +547,7 @@ func (c *cycle) deliver(item *OutboxItem) bool {
 	failure := "the webhook returned " + answer
 	if err != nil {
 		failure = err.Error()
+		c.unreachable[route.URL] = true
 	}
 	if item.Attempts >= len(deliveryRetries) {
 		c.summary.Dropped++
@@ -597,13 +600,6 @@ func (w *Watcher) Post(route Route, event Event) (bool, string, error) {
 func (c *cycle) prune() {
 	now := c.now()
 	for _, account := range c.state.Accounts {
-		if account.Mail != nil {
-			for id, at := range account.Mail.Seen {
-				if now.Sub(time.UnixMilli(at)) > seenKept {
-					delete(account.Mail.Seen, id)
-				}
-			}
-		}
 		if account.Teams != nil {
 			for thread, at := range account.Teams.Threads {
 				if now.Sub(time.UnixMilli(at)) > threadsKept {

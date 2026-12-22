@@ -1,9 +1,11 @@
 package mail
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,6 +52,43 @@ func TestWritesAreNeverRepeated(t *testing.T) {
 	attempts = 0
 	if err := client.MoveToDeletedItems("message-1"); err == nil || attempts != 1 {
 		t.Fatalf("a failed delete must not be repeated: attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestConcurrentRequestsRenewTheTokenOnce(t *testing.T) {
+	const parents = maxConcurrentRequests * 2
+	var rejected atomic.Int32
+	allRejected := make(chan struct{})
+	client := clientFor(t, func(writer http.ResponseWriter, incoming *http.Request) {
+		if incoming.URL.Path == "/me/mailFolders" {
+			folders := make([]string, parents)
+			for i := range folders {
+				folders[i] = fmt.Sprintf(`{"id":"f%d","displayName":"F%d","childFolderCount":1}`, i, i)
+			}
+			_, _ = fmt.Fprintf(writer, `{"value":[%s]}`, strings.Join(folders, ","))
+			return
+		}
+		if incoming.Header.Get("Authorization") == "Bearer token" {
+			if rejected.Add(1) == maxConcurrentRequests {
+				close(allRejected)
+			}
+			<-allRejected
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = writer.Write([]byte(`{"value":[{"id":"child","displayName":"Child","childFolderCount":0}]}`))
+	})
+	renewals := 0
+	client.Renew = func() (string, error) {
+		renewals++
+		return "renewed", nil
+	}
+	folders, err := client.ListFolders()
+	if err != nil || len(folders) != parents*2 || folders[0].Path != "F0" || folders[1].Path != "F0/Child" {
+		t.Fatalf("got %+v %v", folders, err)
+	}
+	if renewals != 1 {
+		t.Fatalf("expected one renewal, got %d", renewals)
 	}
 }
 

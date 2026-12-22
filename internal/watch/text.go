@@ -23,18 +23,16 @@ var (
 		regexp.MustCompile(`(?is)<style\b.*?</style>`),
 		regexp.MustCompile(`(?is)<script\b.*?</script>`),
 	}
-	anchorPattern     = regexp.MustCompile(`(?is)<a\b[^>]*\bhref` + `[` + jsSpaceClass + `]*=[` + jsSpaceClass + `]*["']([^"']*)["'][^>]*>(.*?)</a>`)
-	breakPattern      = regexp.MustCompile(`(?i)<br[` + jsSpaceClass + `]*/?>`)
-	blockEndPattern   = regexp.MustCompile(`(?i)</(p|div|li|tr|h[1-6]|table|ul|ol|blockquote)>`)
-	tagPattern        = regexp.MustCompile(`<[^>]+>`)
-	entityPattern     = regexp.MustCompile(`(?i)&(#x[0-9a-f]+|#[0-9]+|[a-z]+);`)
-	inlineSpace       = regexp.MustCompile(`[\t\v\f\r\p{Zs}\x{2028}\x{2029}\x{FEFF}]+`)
-	spaceAroundBreak  = regexp.MustCompile(` ?\n ?`)
-	blankLines        = regexp.MustCompile(`\n{3,}`)
-	anySpace          = regexp.MustCompile(`[` + jsSpaceClass + `]+`)
-	entities          = map[string]string{"amp": "&", "lt": "<", "gt": ">", "quot": `"`, "apos": "'", "nbsp": " "}
-	hexEntityPrefix   = regexp.MustCompile(`(?i)^#x`)
-	decimalEntityName = regexp.MustCompile(`^#[0-9]+$`)
+	anchorPattern    = regexp.MustCompile(`(?is)<a\b[^>]*\bhref` + `[` + jsSpaceClass + `]*=[` + jsSpaceClass + `]*["']([^"']*)["'][^>]*>(.*?)</a>`)
+	breakPattern     = regexp.MustCompile(`(?i)<br[` + jsSpaceClass + `]*/?>`)
+	blockEndPattern  = regexp.MustCompile(`(?i)</(p|div|li|tr|h[1-6]|table|ul|ol|blockquote)>`)
+	tagPattern       = regexp.MustCompile(`<[^>]+>`)
+	entityPattern    = regexp.MustCompile(`(?i)&(#x[0-9a-f]+|#[0-9]+|[a-z]+);`)
+	inlineSpace      = regexp.MustCompile(`[\t\v\f\r\p{Zs}\x{2028}\x{2029}\x{FEFF}]+`)
+	spaceAroundBreak = regexp.MustCompile(` ?\n ?`)
+	blankLines       = regexp.MustCompile(`\n{3,}`)
+	anySpace         = regexp.MustCompile(`[` + jsSpaceClass + `]+`)
+	entities         = map[string]string{"amp": "&", "lt": "<", "gt": ">", "quot": `"`, "apos": "'", "nbsp": " "}
 )
 
 func isJSSpace(r rune) bool {
@@ -63,22 +61,19 @@ func UnwrapSafelinks(text string) string {
 
 func decodeEntities(text string) string {
 	return entityPattern.ReplaceAllStringFunc(text, func(entity string) string {
-		name := entity[1 : len(entity)-1]
-		if !strings.HasPrefix(name, "#") {
-			if decoded, ok := entities[strings.ToLower(name)]; ok {
+		name := strings.ToLower(entity[1 : len(entity)-1])
+		number, numeric := strings.CutPrefix(name, "#")
+		if !numeric {
+			if decoded, ok := entities[name]; ok {
 				return decoded
 			}
 			return entity
 		}
-		var code int64
-		var err error
-		if hexEntityPrefix.MatchString(name) {
-			code, err = strconv.ParseInt(name[2:], 16, 32)
-		} else if decimalEntityName.MatchString(name) {
-			code, err = strconv.ParseInt(name[1:], 10, 32)
-		} else {
-			return entity
+		base := 10
+		if digits, hexadecimal := strings.CutPrefix(number, "x"); hexadecimal {
+			number, base = digits, 16
 		}
+		code, err := strconv.ParseInt(number, base, 32)
 		if err != nil || code <= 0 || code > unicode.MaxRune {
 			return entity
 		}

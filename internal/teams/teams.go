@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/riccardopll/m365/internal/config"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 // SelfChatID is the chat where an account keeps notes to itself.
@@ -57,7 +58,7 @@ func NewClient(skypeToken, displayName, region string) (*Client, error) {
 		MessageHost: host,
 		SkypeToken:  skypeToken,
 		DisplayName: displayName,
-		HTTP:        &http.Client{Timeout: 20 * time.Second},
+		HTTP:        web.Client(20 * time.Second),
 		Sleep:       time.Sleep,
 	}, nil
 }

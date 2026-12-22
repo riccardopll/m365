@@ -17,12 +17,15 @@ import (
 	"github.com/riccardopll/m365/internal/watch"
 )
 
-const minWatchInterval = 10 * time.Second
+const (
+	minWatchInterval = 10 * time.Second
+	statusEntries    = 20
+)
 
 func (a *App) watcher() (*watch.Watcher, error) {
 	watcher := watch.New(a.Auth.Dir)
 	if a.account != "" {
-		account, err := a.pushAccount()
+		account, err := a.accountKey()
 		if err != nil {
 			return nil, err
 		}
@@ -125,7 +128,7 @@ func (a *App) watchCommand() *cobra.Command {
 		Short: "Watch an account's new mail or Teams messages and send them to a webhook URL",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
-			selected, err := kinds(routeKinds)
+			selected, account, err := a.selection(routeKinds)
 			if err != nil {
 				return nil, err
 			}
@@ -134,10 +137,6 @@ func (a *App) watchCommand() *cobra.Command {
 				return nil, err
 			}
 			target, err := watch.ValidateRoute(routeURL, secret)
-			if err != nil {
-				return nil, err
-			}
-			account, err := a.pushAccount()
 			if err != nil {
 				return nil, err
 			}
@@ -187,11 +186,7 @@ func (a *App) watchCommand() *cobra.Command {
 		Short: "Stop watching an account's items of a kind",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
-			selected, err := kinds(removeKinds)
-			if err != nil {
-				return nil, err
-			}
-			account, err := a.pushAccount()
+			selected, account, err := a.selection(removeKinds)
 			if err != nil {
 				return nil, err
 			}
@@ -209,113 +204,6 @@ func (a *App) watchCommand() *cobra.Command {
 	}
 	kindFlag(routeRemove, &removeKinds)
 
-	var skipAddKinds []string
-	skipAdd := &cobra.Command{
-		Use:   "add <rule>...",
-		Short: "Stop sending an account's items from matching senders to its webhook",
-		Long:  "Stop sending an account's items from matching senders to its webhook.\n\n" + watchSkipRulesHelp,
-		Example: "  m365 watch skip add --account work --kind mail alerts@example.com\n" +
-			"  m365 watch skip add --account work --kind mail example.org 'no-reply@*'",
-		Args: cobra.MinimumNArgs(1),
-		RunE: a.run(func(_ *cobra.Command, args []string) (any, error) {
-			return a.changeWatchSkipRules(true, skipAddKinds, args)
-		}),
-	}
-	kindFlag(skipAdd, &skipAddKinds)
-
-	var skipRemoveKinds []string
-	skipRemove := &cobra.Command{
-		Use:     "remove <rule>...",
-		Short:   "Send an account's items from matching senders to its webhook again",
-		Example: "  m365 watch skip remove --account work --kind mail alerts@example.com",
-		Args:    cobra.MinimumNArgs(1),
-		RunE: a.run(func(_ *cobra.Command, args []string) (any, error) {
-			return a.changeWatchSkipRules(false, skipRemoveKinds, args)
-		}),
-	}
-	kindFlag(skipRemove, &skipRemoveKinds)
-
-	var skipListKinds []string
-	skipList := &cobra.Command{
-		Use:   "list",
-		Short: "List the skip rules of every account, or of the one given with --account",
-		Args:  cobra.NoArgs,
-		RunE: a.run(func(*cobra.Command, []string) (any, error) {
-			var selected []string
-			if len(skipListKinds) > 0 {
-				var err error
-				if selected, err = kinds(skipListKinds); err != nil {
-					return nil, err
-				}
-			}
-			account := ""
-			if a.account != "" {
-				var err error
-				if account, err = a.pushAccount(); err != nil {
-					return nil, err
-				}
-			}
-			settings, err := watch.LoadSettings(a.Auth.Dir)
-			if err != nil {
-				return nil, err
-			}
-			rules := []any{}
-			for _, rule := range settings.SkipRules {
-				if (account != "" && rule.Account != account) || (selected != nil && !slices.Contains(selected, rule.Kind)) {
-					continue
-				}
-				rules = append(rules, record(field("account", rule.Account), field("kind", rule.Kind),
-					field("rule", rule.Rule), field("created", rule.Created)))
-			}
-			return rules, nil
-		}),
-	}
-	skipList.Flags().StringSliceVar(&skipListKinds, "kind", nil, "Only mail, teams, or both (comma-separated)")
-
-	var skipCheckKinds []string
-	skipCheck := &cobra.Command{
-		Use:     "check <sender>...",
-		Short:   "Tell whether an account's rules would skip an item from a sender, without sending anything",
-		Example: "  m365 watch skip check --account work --kind mail alerts@example.com someone@example.net",
-		Args:    cobra.MinimumNArgs(1),
-		RunE: a.run(func(_ *cobra.Command, args []string) (any, error) {
-			selected, err := kinds(skipCheckKinds)
-			if err != nil {
-				return nil, err
-			}
-			account, err := a.pushAccount()
-			if err != nil {
-				return nil, err
-			}
-			settings, err := watch.LoadSettings(a.Auth.Dir)
-			if err != nil {
-				return nil, err
-			}
-			var results []any
-			for _, kind := range selected {
-				for _, sender := range args {
-					checked := sender
-					if kind == watch.KindMail {
-						checked = watch.AddressOf(sender)
-					}
-					rule := watch.MatchingSkipRule(settings.SkipRules, account, kind, []string{checked})
-					var matched any
-					if rule != "" {
-						matched = rule
-					}
-					results = append(results, record(field("account", account), field("kind", kind),
-						field("sender", sender), field("skipped", rule != ""), field("rule", matched)))
-				}
-			}
-			return results, nil
-		}),
-	}
-	kindFlag(skipCheck, &skipCheckKinds)
-
-	skip := group("skip", "Keep items from chosen senders away from an account's webhook",
-		skipAdd, skipList, skipRemove, skipCheck)
-	skip.Long = "Keep items from chosen senders away from an account's webhook.\n\n" + watchSkipRulesHelp
-
 	status := &cobra.Command{
 		Use:   "status",
 		Short: "Show routes, skip rules, what is watched, recent deliveries, and what was skipped",
@@ -331,11 +219,7 @@ func (a *App) watchCommand() *cobra.Command {
 		Short: "Send a signed test event to an account's webhook",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
-			selected, err := kinds(testKinds)
-			if err != nil {
-				return nil, err
-			}
-			account, err := a.pushAccount()
+			selected, account, err := a.selection(testKinds)
 			if err != nil {
 				return nil, err
 			}
@@ -379,53 +263,10 @@ func (a *App) watchCommand() *cobra.Command {
 
 	root.AddCommand(
 		group("route", "Choose what m365 watch watches and the webhook it sends each item to", routeSet, routeRemove),
-		skip, status, test,
+		a.skipCommand("watch", watchSkipRulesHelp, func() (skipRules, error) { return localSkipRules{a.Auth.Dir}, nil }),
+		status, test,
 	)
 	return root
-}
-
-func (a *App) changeWatchSkipRules(add bool, kindValues, values []string) (any, error) {
-	selected, err := kinds(kindValues)
-	if err != nil {
-		return nil, err
-	}
-	for _, value := range values {
-		if err := nonEmpty("a skip rule", value); err != nil {
-			return nil, err
-		}
-	}
-	account, err := a.pushAccount()
-	if err != nil {
-		return nil, err
-	}
-	settings, err := watch.LoadSettings(a.Auth.Dir)
-	if err != nil {
-		return nil, err
-	}
-	outcome := "removed"
-	if add {
-		outcome = "added"
-	}
-	var results []any
-	for _, kind := range selected {
-		for _, value := range values {
-			rule, err := watch.ValidateSkipRule(kind, value)
-			if err != nil {
-				return nil, err
-			}
-			var changed bool
-			if add {
-				changed = settings.AddSkipRule(watch.SkipRule{
-					Account: account, Kind: kind, Rule: rule, Created: watch.Timestamp(time.Now()),
-				})
-			} else {
-				changed = settings.RemoveSkipRule(account, kind, rule)
-			}
-			results = append(results, record(field("account", account), field("kind", kind),
-				field("rule", rule), field(outcome, changed)))
-		}
-	}
-	return results, watch.SaveSettings(a.Auth.Dir, settings)
 }
 
 func (a *App) watchStatus() (any, error) {
@@ -442,10 +283,6 @@ func (a *App) watchStatus() (any, error) {
 		unlock()
 	} else {
 		running = true
-	}
-	rules := make([]any, len(settings.SkipRules))
-	for i, rule := range settings.SkipRules {
-		rules[i] = record(field("account", rule.Account), field("kind", rule.Kind), field("rule", rule.Rule))
 	}
 	sources := make([]any, len(settings.Routes))
 	for i, route := range settings.Routes {
@@ -468,29 +305,22 @@ func (a *App) watchStatus() (any, error) {
 		sources[i] = record(field("account", route.Account), field("kind", route.Kind),
 			field("last_ok", lastOK), field("error", lastError), field("sign_in_failing_since", failingSince))
 	}
-	deliveries, skipped := []any{}, []any{}
-	for i := len(state.Log) - 1; i >= 0; i-- {
-		entry := state.Log[i]
+	var deliveries, skipped []watch.LogEntry
+	for _, entry := range slices.Backward(state.Log) {
 		if entry.Outcome == "skipped" {
-			if len(skipped) < 20 {
-				skipped = append(skipped, record(field("at", entry.At), field("account", entry.Account),
-					field("kind", entry.Kind), field("rule", optional(entry.Rule)), field("detail", entry.Detail),
-					field("event_id", entry.EventID)))
-			}
-		} else if len(deliveries) < 20 {
-			deliveries = append(deliveries, record(field("at", entry.At), field("account", entry.Account),
-				field("kind", entry.Kind), field("outcome", entry.Outcome), field("detail", entry.Detail),
-				field("event_id", entry.EventID)))
+			skipped = append(skipped, entry)
+		} else {
+			deliveries = append(deliveries, entry)
 		}
 	}
 	return record(
 		field("running", running),
 		field("routes", routeRecords(settings.Routes)),
-		field("skip_rules", rules),
+		field("skip_rules", skipRuleRecords(settings.SkipRules)),
 		field("sources", sources),
 		field("pending_deliveries", len(state.Outbox)),
-		field("recent_deliveries", deliveries),
-		field("recent_skipped", skipped),
+		field("recent_deliveries", deliveryRecords(deliveries[:min(len(deliveries), statusEntries)])),
+		field("recent_skipped", skippedRecords(skipped[:min(len(skipped), statusEntries)])),
 	), nil
 }
 

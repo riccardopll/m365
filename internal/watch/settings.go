@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/riccardopll/m365/internal/config"
+	"github.com/riccardopll/m365/internal/web"
 )
 
 const (
@@ -123,8 +124,7 @@ func ValidateRoute(raw, secret string) (string, error) {
 	if err != nil || target.Host == "" {
 		return "", config.Errorf("The webhook URL is not a URL.")
 	}
-	local := target.Hostname() == "localhost" || target.Hostname() == "127.0.0.1"
-	if target.Scheme != "https" && !(target.Scheme == "http" && local) {
+	if !web.IsSecureOrLocal(target) {
 		return "", config.Errorf("The webhook URL must start with https://.")
 	}
 	if len(secret) < 16 {

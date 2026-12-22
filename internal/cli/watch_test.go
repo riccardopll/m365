@@ -236,6 +236,45 @@ func TestWatchRetriesAFailedDelivery(t *testing.T) {
 	}
 }
 
+func TestWatchSendsMailReceivedInTheSameSecondOnce(t *testing.T) {
+	s, hook := watching(t, "mail")
+	s.ok("watch", "--once")
+	first, later := soon(), time.Now().UTC().Add(time.Hour).Format("2006-01-02T15:04:05Z")
+	for _, arrival := range []struct{ id, received string }{{"m1", first}, {"m2", first}, {"m3", later}} {
+		s.fake.addMail(arrival.id, object{"receivedDateTime": arrival.received})
+		s.ok("watch", "--once")
+		if received := hook.take(); len(received) != 1 || data(t, received[0])["id"] != arrival.id {
+			t.Fatalf("expected only %s: %+v", arrival.id, received)
+		}
+	}
+	state, err := watch.LoadState(s.app.Auth.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen := state.Accounts["ada@work.example"].Mail.Seen; len(seen) != 1 || seen["m3"] == 0 {
+		t.Fatalf("mail from before the cursor is still remembered: %v", seen)
+	}
+}
+
+func TestWatchTriesAnUnreachableWebhookOncePerCheck(t *testing.T) {
+	s, dead := watching(t, "mail")
+	live := newWebhook(t)
+	s.ok("watch", "route", "set", "--kind", "teams", "--unfiltered", "--url", live.server.URL, "--secret-file", writeFile(t, watchSecret))
+	chat := object{"id": "19:ada_grace@unq.gbl.spaces", "lastMessage": object{"id": "100"}}
+	s.fake.conversations = []object{chat}
+	s.ok("watch", "--once")
+	dead.server.Close()
+	s.fake.addMail("m1", object{"receivedDateTime": soon()})
+	s.fake.addMail("m2", object{"receivedDateTime": soon()})
+	s.fake.chatMessages["19:ada_grace@unq.gbl.spaces"] = []object{chatMessage("101", "Grace", "hi")}
+	chat["lastMessage"] = object{"id": "101"}
+	expect(t, s.ok("watch", "--once"), "delivered: 1\nskipped: 0\nretrying: 1\ndropped: 0\npending_deliveries: 2\nerrors: []\n")
+	expect(t, s.ok("watch", "--once"), "delivered: 0\nskipped: 0\nretrying: 1\ndropped: 0\npending_deliveries: 2\nerrors: []\n")
+	if received := live.take(); len(received) != 1 {
+		t.Fatalf("the reachable webhook was held up: %+v", received)
+	}
+}
+
 func TestWatchAlertsWhenTheSignInIsRefusedAndRestored(t *testing.T) {
 	s, hook := watching(t, "mail,teams")
 	s.ok("watch", "--once")
