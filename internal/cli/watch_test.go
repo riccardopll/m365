@@ -315,6 +315,54 @@ func TestWatchAlertsWhenTheSignInIsRefusedAndRestored(t *testing.T) {
 	}
 }
 
+func TestWatchSendsABearerKey(t *testing.T) {
+	s := newSession(t)
+	s.login(work)
+	const key = "crsr_0123456789abcdef"
+	var headers []http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, incoming *http.Request) {
+		headers = append(headers, incoming.Header.Clone())
+		if incoming.Header.Get("Authorization") != "Bearer "+key {
+			writer.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(server.Close)
+	set := []string{"watch", "route", "set", "--kind", "mail", "--url", server.URL, "--secret-file"}
+
+	s.ok(append(set, writeFile(t, key+"\n"))...)
+	if code, stdout, _ := s.run("watch", "test", "--kind", "mail"); code != 1 || !strings.Contains(stdout, "HTTP 401") {
+		t.Fatalf("a signed route should be refused, got exit %d: %s", code, stdout)
+	}
+	s.ok(append(set, writeFile(t, key+"\n"), "--auth", "bearer")...)
+	expectContains(t, s.ok("watch", "test", "--kind", "mail"), "ada@work.example,mail,true,HTTP 200,evt_")
+	s.ok("watch", "--once")
+	s.fake.addMail("new", object{"receivedDateTime": soon()})
+	expectContains(t, s.ok("watch", "--once"), "delivered: 1\n")
+
+	if len(headers) != 3 {
+		t.Fatalf("expected 3 requests, got %d", len(headers))
+	}
+	if headers[0].Get("Authorization") != "" || headers[0].Get("X-M365-Signature") == "" {
+		t.Fatalf("a signed route must not send its secret: %v", headers[0])
+	}
+	for _, header := range headers[1:] {
+		if header.Get("X-M365-Signature") != "" {
+			t.Fatalf("a bearer route should not be signed: %v", header)
+		}
+	}
+	if strings.Contains(s.ok("watch", "status"), key) {
+		t.Fatal("the bearer key was printed")
+	}
+
+	code, _, stderr := s.run(append(set, writeFile(t, "Authorization: Bearer "+key), "--auth", "bearer")...)
+	if code != 1 || !strings.Contains(stderr, "The bearer key must be the key alone") {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if code, _, _ := s.run(append(set, writeFile(t, key), "--auth", "basic")...); code != 2 {
+		t.Fatalf("an unknown --auth should be a usage error, got exit %d", code)
+	}
+}
+
 func TestWatchCommandChecks(t *testing.T) {
 	s := newSession(t)
 	s.login(work)
