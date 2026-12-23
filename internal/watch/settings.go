@@ -14,6 +14,9 @@ const (
 	settingsFile = "watch.json"
 	stateFile    = "watch-state.json"
 	lockFile     = "watch.lock"
+
+	AuthSignature = "signature"
+	AuthBearer    = "bearer"
 )
 
 type Route struct {
@@ -21,6 +24,7 @@ type Route struct {
 	Kind       string `json:"kind"`
 	URL        string `json:"url"`
 	Secret     string `json:"secret"`
+	Auth       string `json:"auth,omitempty"`
 	FolderID   string `json:"folder_id,omitempty"`
 	Folder     string `json:"folder,omitempty"`
 	Unfiltered bool   `json:"unfiltered,omitempty"`
@@ -119,7 +123,7 @@ func (s *Settings) RemoveSkipRule(account, kind, rule string) bool {
 	return len(s.SkipRules) != before
 }
 
-func ValidateRoute(raw, secret string) (string, error) {
+func ValidateRoute(raw, secret, auth string) (string, error) {
 	target, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || target.Host == "" {
 		return "", config.Errorf("The webhook URL is not a URL.")
@@ -129,6 +133,9 @@ func ValidateRoute(raw, secret string) (string, error) {
 	}
 	if len(secret) < 16 {
 		return "", config.Errorf("The route secret must be at least 16 characters long.")
+	}
+	if auth == AuthBearer && strings.ContainsFunc(secret, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return "", config.Errorf("The bearer key must be the key alone, without spaces or an \"Authorization: Bearer\" prefix.")
 	}
 	return target.String(), nil
 }

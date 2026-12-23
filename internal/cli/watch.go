@@ -121,13 +121,16 @@ func (a *App) watchCommand() *cobra.Command {
 	root.Flags().BoolVar(&once, "once", false, "Check and deliver once, print a summary, and exit")
 
 	var routeKinds []string
-	var routeURL, secretFile, folder string
+	var routeURL, secretFile, authMode, folder string
 	var unfiltered bool
 	routeSet := &cobra.Command{
 		Use:   "set",
 		Short: "Watch an account's new mail or Teams messages and send them to a webhook URL",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
+			if authMode != watch.AuthSignature && authMode != watch.AuthBearer {
+				return nil, usagef("--auth must be %s or %s", watch.AuthSignature, watch.AuthBearer)
+			}
 			selected, account, err := a.selection(routeKinds)
 			if err != nil {
 				return nil, err
@@ -136,7 +139,7 @@ func (a *App) watchCommand() *cobra.Command {
 			if err != nil {
 				return nil, err
 			}
-			target, err := watch.ValidateRoute(routeURL, secret)
+			target, err := watch.ValidateRoute(routeURL, secret, authMode)
 			if err != nil {
 				return nil, err
 			}
@@ -146,7 +149,7 @@ func (a *App) watchCommand() *cobra.Command {
 			}
 			var changed []watch.Route
 			for _, kind := range selected {
-				route := watch.Route{Account: account, Kind: kind, URL: target, Secret: secret}
+				route := watch.Route{Account: account, Kind: kind, URL: target, Secret: secret, Auth: authMode}
 				if kind == watch.KindMail {
 					client, _, err := a.mailClientFor(account, false)
 					if err != nil {
@@ -172,7 +175,9 @@ func (a *App) watchCommand() *cobra.Command {
 	kindFlag(routeSet, &routeKinds)
 	routeSet.Flags().StringVar(&routeURL, "url", "", "Webhook URL that receives each new item")
 	routeSet.Flags().StringVar(&secretFile, "secret-file", "",
-		"File holding the secret that signs this route's requests, or '-' for standard input")
+		"File holding the secret that signs this route's requests, or its bearer key, or '-' for standard input")
+	routeSet.Flags().StringVar(&authMode, "auth", watch.AuthSignature,
+		"How requests prove who sent them: signature (X-M365-Signature) or bearer (Authorization: Bearer <key>)")
 	routeSet.Flags().StringVar(&folder, "folder", "inbox",
 		"Mail folder to watch: a path, ID, or inbox/drafts/sent/deleted/junk/archive")
 	routeSet.Flags().BoolVar(&unfiltered, "unfiltered", false,
@@ -216,7 +221,7 @@ func (a *App) watchCommand() *cobra.Command {
 	var testKinds []string
 	test := &cobra.Command{
 		Use:   "test",
-		Short: "Send a signed test event to an account's webhook",
+		Short: "Send a test event to an account's webhook",
 		Args:  cobra.NoArgs,
 		RunE: a.run(func(*cobra.Command, []string) (any, error) {
 			selected, account, err := a.selection(testKinds)
@@ -363,6 +368,12 @@ sends (see "m365 push --help"), and a failed delivery is retried for about a day
 refuses an account's sign-in until its owner signs in again, its webhooks receive a
 sign_in_failed alert, and a sign_in_restored alert once "m365 login" has fixed it. What arrived
 in between is sent then. "m365 watch status" lists what was sent and skipped.
+
+Some webhooks, such as Grok Bot routines, expect an API key instead of a signature. Put the key
+alone in the secret file and pass --auth bearer; requests then carry "Authorization: Bearer <key>"
+and no X-M365-Signature header:
+
+  m365 watch route set --account work --kind mail --url https://example.com/hook --auth bearer --secret-file work.key
 
 To run it as a systemd user service, save this as ~/.config/systemd/user/m365-watch.service,
 with the path to m365 in ExecStart:

@@ -571,7 +571,11 @@ func (w *Watcher) Post(route Route, event Event) (bool, string, error) {
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", "m365-watch")
-	request.Header.Set("X-M365-Signature", Signature(route.Secret, body, w.Now().Unix()))
+	if route.Auth == AuthBearer {
+		request.Header.Set("Authorization", "Bearer "+route.Secret)
+	} else {
+		request.Header.Set("X-M365-Signature", Signature(route.Secret, body, w.Now().Unix()))
+	}
 	response, err := w.HTTP.Do(request)
 	if err != nil {
 		var urlErr *url.Error
